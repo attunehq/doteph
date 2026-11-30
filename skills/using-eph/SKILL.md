@@ -540,10 +540,10 @@ return, so they run as normal commands.
 This skill covers the common path. For anything it does not answer, fetch the
 user guide as Markdown instead of guessing:
 
-- https://attunehq.github.io/doteph/llms.txt: an index of every chapter, each
+- https://doteph.tunas.dev/llms.txt: an index of every chapter, each
   linked to its raw `.md` URL.
-- https://attunehq.github.io/doteph/llms-full.txt: the whole guide in one file.
-- https://attunehq.github.io/doteph/guide/for-agents.md: the terse quick
+- https://doteph.tunas.dev/llms-full.txt: the whole guide in one file.
+- https://doteph.tunas.dev/guide/for-agents.md: the terse quick
   reference for agents and scripts.
 
 Any guide page's Markdown is its URL without the trailing slash, plus `.md`.
