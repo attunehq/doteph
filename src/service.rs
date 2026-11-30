@@ -11,8 +11,9 @@ use anyhow::{Context, Result, bail};
 use bollard::Docker;
 use bollard::models::{ContainerCreateBody, ContainerSummaryStateEnum, HostConfig, PortBinding};
 use bollard::query_parameters::{
-    CreateContainerOptions, CreateImageOptionsBuilder, ListContainersOptionsBuilder,
-    RemoveContainerOptionsBuilder, RemoveVolumeOptionsBuilder, StopContainerOptionsBuilder,
+    CreateContainerOptions, CreateImageOptionsBuilder, InspectImageOptions,
+    ListContainersOptionsBuilder, RemoveContainerOptionsBuilder, RemoveVolumeOptionsBuilder,
+    StopContainerOptionsBuilder,
 };
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
@@ -1966,7 +1967,7 @@ impl DockerClient {
     /// Resolve an image reference to the immutable local image ID.
     async fn image_id(&self, image: &str) -> Result<String> {
         self.client
-            .inspect_image(image)
+            .inspect_image(image, None::<InspectImageOptions>)
             .await
             .with_context(|| format!("failed to inspect image {image}"))?
             .id
@@ -1976,7 +1977,12 @@ impl DockerClient {
     /// Ensure an image is available locally
     async fn ensure_image(&self, image: &str) -> Result<()> {
         // Check if image exists
-        if self.client.inspect_image(image).await.is_ok() {
+        if self
+            .client
+            .inspect_image(image, None::<InspectImageOptions>)
+            .await
+            .is_ok()
+        {
             debug!("Image {} already exists", image);
             return Ok(());
         }

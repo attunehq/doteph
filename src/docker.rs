@@ -45,11 +45,14 @@ pub(crate) async fn connect() -> Result<Docker> {
     };
     let client =
         client.with_context(|| format!("failed to connect to docker (is docker running?){via}"))?;
+    // A context's client is pinned to bollard's API version, which a daemon
+    // older than that refuses outright. Negotiating settles on the highest
+    // version both sides speak before any other request, and its unversioned
+    // probe doubles as the check that the daemon answers.
     client
-        .ping()
+        .negotiate_version()
         .await
-        .with_context(|| format!("failed to ping docker daemon{via}"))?;
-    Ok(client)
+        .with_context(|| format!("failed to reach docker daemon{via}"))
 }
 
 /// The inputs the docker CLI consults to choose a daemon, read once from the
