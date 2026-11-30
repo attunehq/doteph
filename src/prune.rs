@@ -1198,7 +1198,8 @@ async fn stop_containers<'a>(
         docker
             .stop_container(id, Some(StopContainerOptionsBuilder::new().t(10).build()))
             .await
-            .or_else(ignore_stopped_or_missing)
+            .map(drop)
+            .or_else(ignore_missing)
             .context("failed to stop container")?;
     }
     Ok(())
@@ -1244,14 +1245,14 @@ fn container_is_running(container: &ContainerSummary) -> bool {
     matches!(container.state, Some(ContainerSummaryStateEnum::RUNNING))
 }
 
-fn ignore_stopped_or_missing<T: Default>(
-    error: BollardError,
-) -> std::result::Result<T, BollardError> {
+/// A container that vanished between listing and stopping needs no stop. One
+/// that was already stopped is not an error at all: bollard reports Docker's
+/// 304 as `StopContainerResult::AlreadyStopped`.
+fn ignore_missing(error: BollardError) -> std::result::Result<(), BollardError> {
     match error {
         BollardError::DockerResponseServerError {
-            status_code: 304 | 404,
-            ..
-        } => Ok(T::default()),
+            status_code: 404, ..
+        } => Ok(()),
         other => Err(other),
     }
 }
