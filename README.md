@@ -31,7 +31,7 @@ installs `eph`, writes a `.eph` file for your project, and installs the agent
 skill, checking with you before it changes anything:
 
 ```text
-Set up eph (https://github.com/attunehq/doteph) for this project. Read https://attunehq.github.io/doteph/guide/index.md and install eph globally. Then look at this project, write a .eph file for the services it needs so each git worktree gets its own, and run eph skills install so future agents know how to use it. Tell me what you plan to change before you change it.
+Set up eph (https://github.com/attunehq/doteph) for this project. Read https://doteph.tunas.dev/guide/index.md and install eph globally. Then look at this project, write a .eph file for the services it needs so each git worktree gets its own, and run eph skills install so future agents know how to use it. Tell me what you plan to change before you change it.
 ```
 
 ### By hand
@@ -120,7 +120,7 @@ in a Claude Code SessionStart hook without starting your app.
 ## Documentation
 
 The full guide lives at
-**[attunehq.github.io/doteph](https://attunehq.github.io/doteph)**, and the
+**[doteph.tunas.dev](https://doteph.tunas.dev)**, and the
 same pages are readable in-repo:
 
 - **[User Guide](docs/user-guide/README.md)**: a guided path from install to
@@ -132,7 +132,7 @@ same pages are readable in-repo:
   reference for AI coding agents and automation. Run `eph skills install` to
   drop that guidance into a repo as a skill your agent discovers
   automatically. Agents fetching docs over the web can start at
-  [`llms.txt`](https://attunehq.github.io/doteph/llms.txt), which links every
+  [`llms.txt`](https://doteph.tunas.dev/llms.txt), which links every
   guide page as raw Markdown.
 - **[Developer Guide](docs/developer-guide/README.md)**: architecture,
   building and testing, and a tour of the internals, for working on `eph`

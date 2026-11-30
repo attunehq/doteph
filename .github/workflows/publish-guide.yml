@@ -1,0 +1,31 @@
+name: Publish guide
+
+# The docs site (doteph.tunas.dev) lives in attunehq/www, under
+# doteph.tunas.dev/, and is deployed by Vercel. Its build fetches the user
+# guide from docs/user-guide on this repository's main, so a guide change only
+# reaches the site when the site rebuilds. This workflow asks Vercel to rebuild
+# it through the project's deploy hook whenever the guide changes on main, so
+# guide edits publish without a change in attunehq/www.
+on:
+  push:
+    branches: [main]
+    paths:
+      - "docs/user-guide/**"
+      - ".github/workflows/publish-guide.yml"
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Trigger the site's Vercel deploy hook
+        env:
+          DEPLOY_HOOK: ${{ secrets.VERCEL_DEPLOY_HOOK_URL }}
+        run: |
+          if [ -z "$DEPLOY_HOOK" ]; then
+            echo "::error::The VERCEL_DEPLOY_HOOK_URL secret is not set; the guide was not published."
+            exit 1
+          fi
+          curl -fsS -X POST "$DEPLOY_HOOK"

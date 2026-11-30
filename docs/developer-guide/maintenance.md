@@ -22,15 +22,14 @@ through these steps in order, skipping any with nothing to do:
    replacement. Do not open a duplicate of work that already has a PR, draft
    or not.
 2. **Security.** Check `gh api repos/attunehq/doteph/dependabot/alerts` for
-   open alerts (Cargo and the `site/` npm tree) and the latest `Security`
-   workflow run on `main` (`cargo audit`). Fix them first, even when the fix
-   is a major upgrade.
+   open alerts (Cargo) and the latest `Security` workflow run on `main`
+   (`cargo audit`). Fix them first, even when the fix is a major upgrade.
 3. **CI health.** Check recent runs on `main` (`gh run list --branch main`),
-   including the Release dry run and the site deploy. Fix failures caused by
+   including the Release dry run and the guide publish. Fix failures caused by
    the repo; report failures that need credentials or an external account.
 4. **Rust toolchain.** Bump `rust-toolchain.toml` to the latest stable release.
 5. **Dependencies.** Upgrade compatible versions, then major versions, then
-   GitHub Actions, then the `site/` npm tree.
+   GitHub Actions.
 6. **Issues and external PRs.** Triage what is new, fix bugs, and implement
    routine feature requests.
 7. **Release.** Cut a patch release when [Releases](#releases) says one is
@@ -47,8 +46,8 @@ work once five maintenance PRs are open and unmerged.
   edit the shared checkout at `/Users/jess/projects/doteph`, and remove the
   worktree when done.
 - One concern per PR: the toolchain bump, the compatible-update batch, each
-  major upgrade, the Actions batch, and the site batch get their own PR, so a
-  revert is one click. Upgrades that must move together share one PR.
+  major upgrade, and the Actions batch get their own PR, so a revert is one
+  click. Upgrades that must move together share one PR.
 - Label every PR the run opens with `maintenance`.
 - Run the [checks](building-and-testing.md#linting-and-formatting) before
   pushing, including the Docker-backed tests (Docker is running on JessBox).
@@ -94,9 +93,6 @@ ones.
 - **GitHub Actions:** bump action major versions (`actions/checkout`,
   `Swatinem/rust-cache`, `taiki-e/install-action`, and so on) in one PR after
   reading their release notes.
-- **Site:** `npm update` in `site/`, then majors (Astro and friends) one per PR,
-  verified with `npm run check` and `npm run build`. Move `node-version` in
-  `.github/workflows/site.yml` to each new Node LTS line.
 - **Deprecated crates:** when a dependency is deprecated or unmaintained,
   choosing a replacement is an escalation; the migration after Jess picks is
   routine.
@@ -170,7 +166,7 @@ release dry-run builds on every target.
 
 **What counts.** A change is releasable when it changes the shipped binary:
 a runtime dependency upgrade, a toolchain bump, a bug fix, or a routine
-additive feature. Changes to dev-dependencies, CI, `site/`, or docs do not
+additive feature. Changes to dev-dependencies, CI, or docs do not
 call for a release on their own; they ride along with the next one.
 
 **When one is due.** Release when the latest tag (`git describe --tags
@@ -220,8 +216,7 @@ asking when all of these hold:
 - it has no unresolved review comments.
 
 Merge with `gh pr merge --squash`. After merging, check that the `main` runs of
-CI, Release, and (for `site/` or `docs/user-guide/` changes) the site deploy
-pass.
+CI, Release, and (for `docs/user-guide/` changes) Publish guide pass.
 
 ## Reporting
 

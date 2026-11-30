@@ -31,7 +31,7 @@ installs `eph`, writes a `.eph` file for your project, and installs the agent
 skill, checking with you before it changes anything:
 
 ```text
-Set up eph (https://github.com/attunehq/doteph) for this project. Read https://attunehq.github.io/doteph/guide/index.md and install eph globally. Then look at this project, write a .eph file for the services it needs so each git worktree gets its own, and run eph skills install so future agents know how to use it. Tell me what you plan to change before you change it.
+Set up eph (https://github.com/attunehq/doteph) for this project. Read https://doteph.tunas.dev/guide/index.md and install eph globally. Then look at this project, write a .eph file for the services it needs so each git worktree gets its own, and run eph skills install so future agents know how to use it. Tell me what you plan to change before you change it.
 ```
 
 ### By hand
