@@ -107,7 +107,7 @@ libc = "0.2"
 # src/proc.rs) and needs the Win32 declarations. Console + Pipes cover the
 # startup std-handle hardening and the regression test's leak probe.
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = [
+windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_System_Console",
