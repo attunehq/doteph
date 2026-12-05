@@ -83,11 +83,13 @@ tokio = { version = "1", features = ["full"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # HTTPS client for `eph update`: fetch the GitHub release metadata, archive, and
-# checksums. Its defaults (rustls + ring + webpki/Mozilla roots) are all
+# checksums. Its defaults (rustls + aws-lc-rs + webpki/Mozilla roots) are all
 # statically linked and vendor their own trust store, so the updater needs no
 # system OpenSSL and no system certificate store: every cross target keeps
 # building with no system dependencies, and a musl/scratch binary can still
-# verify GitHub's certificate.
+# verify GitHub's certificate. aws-lc-rs (ureq's default since 3.6) adds hybrid
+# post-quantum key exchange; it compiles bundled C, which the release cross
+# builds cover.
 ureq = "3"
 
 # Unix-only: tearing down a `run=` service signals the shell's whole process
