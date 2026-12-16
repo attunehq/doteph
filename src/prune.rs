@@ -1450,10 +1450,16 @@ async fn remove_containers(
             continue;
         };
         info!("Removing container {id}");
+        // Also its anonymous volumes; see `DockerClient::remove_container` in service.rs.
         docker
             .remove_container(
                 &id,
-                Some(RemoveContainerOptionsBuilder::new().force(true).build()),
+                Some(
+                    RemoveContainerOptionsBuilder::new()
+                        .force(true)
+                        .v(true)
+                        .build(),
+                ),
             )
             .await
             .or_else(ignore_not_found)

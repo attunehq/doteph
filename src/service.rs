@@ -1668,15 +1668,26 @@ impl DockerClient {
         Ok(false)
     }
 
-    /// Remove a container. Returns `true` if a container existed and was
-    /// removed, `false` if there was nothing under that name.
+    /// Remove a container and its anonymous volumes. Returns `true` if a
+    /// container existed and was removed, `false` if there was nothing under
+    /// that name.
+    ///
+    /// Images such as Postgres and Redis declare volumes; any not covered by a
+    /// `volume=` mount become anonymous volumes. Docker keeps those after the
+    /// container unless asked, and nothing can mount them again, so they leaked
+    /// disk on every recreate and clean. Named volumes are never removed here.
     pub(crate) async fn remove_container(&self, name: &str) -> Result<bool> {
         if let Some(info) = self.get_container(name).await? {
             info!("Removing container {}", name);
             self.client
                 .remove_container(
                     &info.id,
-                    Some(RemoveContainerOptionsBuilder::new().force(true).build()),
+                    Some(
+                        RemoveContainerOptionsBuilder::new()
+                            .force(true)
+                            .v(true)
+                            .build(),
+                    ),
                 )
                 .await
                 .context("failed to remove container")?;

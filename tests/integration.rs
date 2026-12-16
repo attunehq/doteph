@@ -2092,6 +2092,87 @@ async fn docker_container_id(name: &str) -> String {
     String::from_utf8_lossy(&output.stdout).trim().to_string()
 }
 
+async fn docker_anonymous_volumes(container: &str) -> Vec<String> {
+    let output = tokio::process::Command::new("docker")
+        .args([
+            "inspect",
+            "--format",
+            "{{range .Mounts}}{{if eq .Type \"volume\"}}{{.Name}} {{end}}{{end}}",
+            container,
+        ])
+        .output()
+        .await
+        .expect("failed to run docker inspect");
+    assert!(
+        output.status.success(),
+        "docker inspect failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout)
+        .split_whitespace()
+        .filter(|name| !name.starts_with("eph-"))
+        .map(str::to_string)
+        .collect()
+}
+
+async fn docker_volume_exists(name: &str) -> bool {
+    tokio::process::Command::new("docker")
+        .args(["volume", "inspect", name])
+        .output()
+        .await
+        .expect("failed to run docker volume inspect")
+        .status
+        .success()
+}
+
+/// redis declares `VOLUME /data`. Without a `volume=` mount there, Docker gives
+/// each container an anonymous volume that it keeps after removal unless asked,
+/// and nothing mounts it again. Recreating or cleaning the service must remove
+/// it. A `volume=` mount at the declared path gets no anonymous volume at all.
+#[tokio::test]
+async fn removing_a_container_removes_its_anonymous_volumes() {
+    let config = |marker: &str| {
+        format!(
+            "[cache]\nimage=redis:7-alpine\nport=6379\nenv.MARKER={marker}\n\n\
+             [db]\nimage=redis:7-alpine\nport=6379\nvolume=data:/data\n"
+        )
+    };
+    let ws = TestWorkspace::new(&config("one"));
+    ws.eph_ok(&["up"]).await;
+    let (prefix, _) = container_prefix_and_state_dir(&ws).await;
+    let first = docker_anonymous_volumes(&format!("{prefix}-cache")).await;
+    assert_eq!(
+        first.len(),
+        1,
+        "redis should get one anonymous volume: {first:?}"
+    );
+    assert!(
+        docker_anonymous_volumes(&format!("{prefix}-db"))
+            .await
+            .is_empty(),
+        "a volume= mount at the declared path leaves no anonymous volume"
+    );
+
+    ws.write_file(".eph", &config("two"));
+    ws.eph_ok(&["up"]).await;
+    assert!(
+        !docker_volume_exists(&first[0]).await,
+        "recreating the container should remove its old anonymous volume"
+    );
+    let second = docker_anonymous_volumes(&format!("{prefix}-cache")).await;
+    assert_eq!(
+        second.len(),
+        1,
+        "the new container gets its own: {second:?}"
+    );
+
+    ws.eph_ok(&["clean"]).await;
+    assert!(
+        !docker_volume_exists(&second[0]).await,
+        "clean should remove the anonymous volume with its container"
+    );
+}
+
 #[tokio::test]
 async fn changed_container_config_recreates_running_and_stopped_containers() {
     let ws = TestWorkspace::new("[box]\nimage=alpine:3.21\ncommand=sleep 300\nenv.MARKER=one\n");
