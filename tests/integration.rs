@@ -23,6 +23,8 @@ mod env_file;
 mod eph_local;
 #[path = "integration/platform_overrides.rs"]
 mod platform_overrides;
+// The fixtures use `sleep`, a Unix command.
+#[cfg(unix)]
 #[path = "integration/start_manual.rs"]
 mod start_manual;
 #[path = "integration/system_prune_force.rs"]

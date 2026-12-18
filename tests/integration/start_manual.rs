@@ -42,7 +42,6 @@ fn smoke_workspace() -> TestWorkspace {
     ws
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn bare_commands_skip_manual_services_and_naming_starts_them() {
     let ws = smoke_workspace();
@@ -97,7 +96,6 @@ async fn bare_commands_skip_manual_services_and_naming_starts_them() {
     ws.clean().await;
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn bare_up_with_only_manual_services_starts_nothing() {
     let ws = TestWorkspace::new("[smoke]\nrun=sleep 600\nstart=manual\n");
@@ -117,7 +115,6 @@ async fn bare_up_with_only_manual_services_starts_nothing() {
 
 // `eph dev` foregrounds the only automatic run= service (the manual
 // `smoke-driver` is not a candidate) and leaves the smoke stack down.
-#[cfg(unix)]
 #[tokio::test]
 async fn dev_skips_manual_services() {
     use std::process::Stdio;
