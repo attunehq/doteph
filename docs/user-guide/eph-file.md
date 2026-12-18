@@ -288,7 +288,7 @@ service metadata and are rejected in top-level variables, `[env]`, and
 | `command=` | no | Override the container's default command. Only legal for `image=`/`dockerfile=` services: a `run=` service's command *is* its `run=` value, and a compose service's command lives in the compose file, so `command=` there is a parse error. |
 | `port=` | no (one per service) | A container port to publish on a random host port. For `run=` services, `port=auto` makes eph allocate the port (see [Running Your App](run-your-app.md#portauto)). Illegal on `compose=` services; use `expose.<name>=` there instead. |
 | `port.<name>=` | one per distinct name | A **named** port, for multi-port services. `port.<name>=auto` is allowed for `run=` services. Same restrictions as `port=`. |
-| `env.<KEY>=` | one per distinct key | An environment variable passed to the service runtime. For Compose it is exported to the Compose CLI; for `run=` it is injected into the host process. |
+| `env.<KEY>=` | one per distinct key | An environment variable passed to the service runtime. For Compose it is exported to the Compose CLI, for both `eph up` and `eph logs`; for `run=` it is injected into the host process. |
 | `volume=` | yes | A volume mount: `name:/path` (named) or `./host:/path` (bind). Only legal for `image=` and `dockerfile=` services. |
 | `healthcheck=` | no | Command that must succeed before the service counts as ready. |
 | `ready-timeout=` | no | Non-zero seconds to wait for the `healthcheck` (default 30; 60 for compose). Requires `healthcheck=`. |

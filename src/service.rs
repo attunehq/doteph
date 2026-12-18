@@ -291,6 +291,22 @@ fn resolve_service_env_strict(
     )
 }
 
+/// The `env.X` values `eph up` exports to `docker compose` for a compose
+/// service, for `docker compose logs`: it parses the compose file too, so a
+/// file that interpolates those variables (`${APP_IMAGE:?}`) needs the same
+/// environment to be read. A value that references a service which is not
+/// running is left out rather than failing the read; compose then reports the
+/// missing variable itself if the file requires it.
+fn compose_logs_env(
+    service: &Service,
+    running: &HashMap<String, RunningService>,
+) -> Vec<(String, String)> {
+    match resolve_service_env_strict(service, running) {
+        Ok(env) => env,
+        Err(partial) => partial.resolved,
+    }
+}
+
 fn resolve_value_strict(
     value: &str,
     running: &HashMap<String, RunningService>,
@@ -1257,9 +1273,15 @@ fn log_indicates_port_conflict(log: &str) -> bool {
 enum LogSource {
     /// A captured `run=` log file at this path.
     File(PathBuf),
-    /// A `docker ...` invocation whose piped output is the log (the args after
-    /// the `docker` program, e.g. `["logs", "--follow", "<container>"]`).
-    Docker(Vec<String>),
+    /// A `docker ...` invocation whose piped output is the log.
+    Docker {
+        /// The args after the `docker` program, e.g.
+        /// `["logs", "--follow", "<container>"]`.
+        args: Vec<String>,
+        /// Extra environment for the invocation: a compose service's `env.X`
+        /// values, which its compose file may interpolate.
+        env: Vec<(String, String)>,
+    },
 }
 
 /// One complete log line, tagged with the service it came from.
@@ -1377,6 +1399,7 @@ async fn stream_file_lines(
 async fn stream_docker_lines(
     name: String,
     args: Vec<String>,
+    env: Vec<(String, String)>,
     tx: mpsc::Sender<LogLine>,
 ) -> Result<()> {
     let label = if args.first().map(String::as_str) == Some("compose") {
@@ -1387,6 +1410,7 @@ async fn stream_docker_lines(
 
     let mut child = TokioCommand::new("docker")
         .args(&args)
+        .envs(env)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -4457,7 +4481,14 @@ impl ServiceManager {
                 self.logs_from_file(name, &self.workspace.log_file_path(name)?, opts)
                     .await
             }
-            ServiceSource::Compose(path) => self.logs_from_compose(name, path, opts).await,
+            ServiceSource::Compose(path) => {
+                let env = if service.env.is_empty() {
+                    Vec::new()
+                } else {
+                    compose_logs_env(service, &self.status().await?)
+                };
+                self.logs_from_compose(name, path, &env, opts).await
+            }
             ServiceSource::Image(_) | ServiceSource::Dockerfile(_) => {
                 let container_name = self.workspace.container_name(name);
                 self.logs_from_container(&container_name, opts).await
@@ -4503,12 +4534,23 @@ impl ServiceManager {
         // Resolve each service to a fully-owned source up front, so the per-source
         // tasks below can move their work in without borrowing `self` or `eph`.
         let mut sources: Vec<(String, LogSource)> = Vec::with_capacity(names.len());
+        let mut running = None;
         for name in names {
             let service = eph
                 .services
                 .get(name)
                 .with_context(|| format!("unknown service: {}", name))?;
-            sources.push((name.clone(), self.log_source(name, service, opts)?));
+            let env = match &service.source {
+                ServiceSource::Compose(_) if !service.env.is_empty() => {
+                    let running = match &mut running {
+                        Some(running) => &*running,
+                        None => running.insert(self.status().await?),
+                    };
+                    compose_logs_env(service, running)
+                }
+                _ => Vec::new(),
+            };
+            sources.push((name.clone(), self.log_source(name, service, opts, env)?));
         }
 
         // A small bounded channel applies natural backpressure: a noisy service
@@ -4522,7 +4564,9 @@ impl ServiceManager {
             tasks.spawn(async move {
                 match source {
                     LogSource::File(path) => stream_file_lines(name, path, follow, tail, tx).await,
-                    LogSource::Docker(args) => stream_docker_lines(name, args, tx).await,
+                    LogSource::Docker { args, env } => {
+                        stream_docker_lines(name, args, env, tx).await
+                    }
                 }
             });
         }
@@ -4589,7 +4633,16 @@ impl ServiceManager {
     }
 
     /// Resolve a service to the owned [`LogSource`] used by [`stream_logs`].
-    fn log_source(&self, name: &str, service: &Service, opts: &LogOptions) -> Result<LogSource> {
+    ///
+    /// `env` is the extra environment for a proxied `docker` invocation (see
+    /// [`compose_logs_env`]); it is ignored for a captured log file.
+    fn log_source(
+        &self,
+        name: &str,
+        service: &Service,
+        opts: &LogOptions,
+        env: Vec<(String, String)>,
+    ) -> Result<LogSource> {
         if let Some(path) = self.failed_start_output(name, service)? {
             return Ok(LogSource::File(path));
         }
@@ -4605,7 +4658,7 @@ impl ServiceManager {
                     args.push("--follow".to_string());
                 }
                 args.push(self.workspace.container_name(name));
-                LogSource::Docker(args)
+                LogSource::Docker { args, env }
             }
             ServiceSource::Compose(path) => {
                 let compose_file = self.workspace.path.join(path);
@@ -4627,7 +4680,7 @@ impl ServiceManager {
                 if opts.follow {
                     args.push("--follow".to_string());
                 }
-                LogSource::Docker(args)
+                LogSource::Docker { args, env }
             }
         };
         Ok(source)
@@ -4764,6 +4817,7 @@ impl ServiceManager {
         &self,
         name: &str,
         compose_path: &str,
+        env: &[(String, String)],
         opts: &LogOptions,
     ) -> Result<()> {
         let compose_file = self.workspace.path.join(compose_path);
@@ -4787,6 +4841,7 @@ impl ServiceManager {
 
         let status = TokioCommand::new("docker")
             .args(&args)
+            .envs(env.iter().map(|(key, value)| (key, value)))
             .status()
             .await
             .context("failed to run `docker compose logs` (is docker on PATH?)")?;
