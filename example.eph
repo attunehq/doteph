@@ -25,6 +25,7 @@ roles_order=dep,app
 
 [postgres]
 image=postgres:16-alpine
+start=auto
 role=dep
 port=5432
 env.POSTGRES_USER=dev
@@ -36,12 +37,14 @@ post-start=cargo sqlx migrate run
 
 [redis]
 image=redis:7-alpine
+start=auto
 role=dep
 port=6379
 healthcheck=redis-cli ping
 
 [minio]
 image=minio/minio
+start=auto
 role=dep
 port.api=9000
 port.console=9001
@@ -52,6 +55,7 @@ volume=miniodata:/data
 
 [mailhog]
 image=mailhog/mailhog
+start=auto
 role=dep
 port.smtp=1025
 port.web=8025
@@ -62,6 +66,7 @@ port.web=8025
 # DATABASE_URL etc. are already set in this process's environment.
 [web]
 run=npm run dev
+start=auto
 role=app
 port=auto
 env.PORT=${web.port}

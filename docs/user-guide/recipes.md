@@ -56,6 +56,7 @@ becomes:
 ```ini
 [postgres]
 image=postgres:16-alpine
+start=auto
 port=5432
 env.POSTGRES_USER=dev
 env.POSTGRES_PASSWORD=dev
@@ -65,6 +66,7 @@ healthcheck=pg_isready -U dev
 
 [redis]
 image=redis:7-alpine
+start=auto
 port=6379
 healthcheck=redis-cli ping
 
@@ -92,6 +94,7 @@ has eph's resolved environment, so `$DATABASE_URL` is set without any `eval`:
 ```ini
 [postgres]
 image=postgres:16-alpine
+start=auto
 port=5432
 env.POSTGRES_USER=dev
 env.POSTGRES_PASSWORD=dev
@@ -130,6 +133,7 @@ of the data volume:
 ```ini
 [postgres]
 image=postgres:16-alpine
+start=auto
 port=5432
 env.POSTGRES_USER=dev
 env.POSTGRES_PASSWORD=dev
@@ -161,6 +165,7 @@ roles_order=dep,app
 
 [postgres]
 image=postgres:16-alpine
+start=auto
 role=dep
 port=5432
 env.POSTGRES_USER=dev
@@ -171,6 +176,7 @@ post-start=npm run db:migrate
 
 [web]
 run=npm run dev
+start=auto
 role=app
 port=auto
 env.PORT=${web.port}
@@ -254,6 +260,50 @@ needs below it); `eph down --role` resolves the **dependent** closure (the
 role plus everything above it that would break without it), torn down in
 reverse start order. Both combine with positional service names. This is what
 the prewarm hook above uses to start the backing tier alone.
+
+## Keep a script-only stack beside the dev stack
+
+Some stacks need inputs that only a script provides, such as an image smoke
+test that runs the image under test. Keep it in the same `.eph` with
+`start=manual`, so bare `eph up`, `eph dev`, and `eph logs` never touch it:
+
+```ini
+[roles_order]
+dep=
+app=dep
+smoke=
+
+[postgres]
+image=postgres:16
+start=auto
+role=dep
+port=5432
+env.POSTGRES_PASSWORD=dev
+
+[web]
+run=npm run dev
+start=auto
+role=app
+port=auto
+env.PORT=${web.port}
+
+[smoke]
+compose=smoke/compose.yaml
+start=manual
+role=smoke
+expose.app=app:8080
+```
+
+The smoke script starts it by name, supplying what its compose file needs:
+
+```sh
+APP_IMAGE=myapp:test eph up smoke
+# ... run the smoke checks ...
+eph down smoke
+```
+
+A `start=auto` service cannot depend on the `smoke` role; the parser rejects
+that, since bare `eph up` would then have to start the smoke stack anyway.
 
 ## Multiple checkouts side by side
 

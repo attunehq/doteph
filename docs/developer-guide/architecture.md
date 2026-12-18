@@ -204,6 +204,31 @@ than treated as ending the section, and the error names the two places a
 variable can legally go (above the first section, or inside a reserved
 `[env]` section).
 
+### Opting a service out of the default set: `start=`
+
+A service declares `start=auto` (the default) or `start=manual`. Bare `eph up`,
+`eph dev`, and bare `eph logs` act on the default set, the `start=auto`
+services; a manual service starts only when named or selected by `--role`
+(issue #185, an image smoke stack whose compose file needs an input only its
+script supplies).
+
+- **Spelling.** An enum value (`auto`/`manual`) rather than a boolean
+  (`autostart=false`) reads as a statement about the service, leaves room for
+  another mode, and avoids a double negative. A top-level `default_roles=` was
+  rejected because it works only in roles mode and puts the choice far from
+  the service it describes.
+- **Explicit by convention.** Omitting `start=` means `auto`, so existing files
+  keep working, but every example in the docs and the bundled skill writes
+  `start=` on every service. Agents copy what they see, so new files say which
+  services a bare `eph up` touches without the reader knowing the default.
+- **No silent no-op.** Naming a service pulls in its dependency roles, so a
+  `start=auto` service whose role depends on a role holding a `start=manual`
+  service would drag it into every bare `eph up`. The parser rejects that file
+  instead of letting the flag silently do nothing.
+- **Teardown is unchanged.** `down`, `clean`, and `system prune` work from
+  recorded state, so a manual service that was started is stopped like any
+  other.
+
 ## Service types
 
 A service declares a source. The "no source" state is rejected at parse time,

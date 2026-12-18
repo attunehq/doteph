@@ -29,6 +29,7 @@ The common case: pull and run an existing image.
 ```ini
 [postgres]
 image=postgres:16-alpine
+start=auto
 port=5432
 env.POSTGRES_USER=dev
 env.POSTGRES_PASSWORD=dev
@@ -55,6 +56,7 @@ Use `command=` to override the image's default command:
 ```ini
 [minio]
 image=minio/minio
+start=auto
 port.api=9000
 port.console=9001
 command=server /data --console-address ":9001"
@@ -72,6 +74,7 @@ to the workspace root.
 ```ini
 [worker]
 dockerfile=./docker/worker.Dockerfile
+start=auto
 context=.
 port=8080
 env.WORKER_THREADS=4
@@ -115,6 +118,7 @@ translating it:
 ```ini
 [kafka]
 compose=./docker/kafka-compose.yml
+start=auto
 expose.kafka=9092
 expose.zookeeper=2181
 ```
@@ -165,6 +169,7 @@ and above all **your own app**):
 ```ini
 [localstack]
 run=localstack start
+start=auto
 port=4566
 env.SERVICES=s3,sqs,dynamodb
 healthcheck=curl -sf http://localhost:4566/_localstack/health
@@ -209,6 +214,7 @@ A service can expose several named ports. Reference them by name:
 ```ini
 [minio]
 image=minio/minio
+start=auto
 port.api=9000
 port.console=9001
 
@@ -229,6 +235,7 @@ Copy these into your `.eph` file and adjust credentials and versions.
 ```ini
 [postgres]
 image=postgres:16-alpine
+start=auto
 port=5432
 env.POSTGRES_USER=dev
 env.POSTGRES_PASSWORD=dev
@@ -245,6 +252,7 @@ DATABASE_URL=postgres://dev:dev@localhost:${postgres.port}/myapp
 ```ini
 [mysql]
 image=mysql:8
+start=auto
 port=3306
 env.MYSQL_ROOT_PASSWORD=dev
 env.MYSQL_DATABASE=myapp
@@ -262,6 +270,7 @@ DATABASE_URL=mysql://dev:dev@localhost:${mysql.port}/myapp
 ```ini
 [redis]
 image=redis:7-alpine
+start=auto
 port=6379
 healthcheck=redis-cli ping
 
@@ -274,6 +283,7 @@ REDIS_URL=redis://localhost:${redis.port}
 ```ini
 [mongo]
 image=mongo:7
+start=auto
 port=27017
 env.MONGO_INITDB_ROOT_USERNAME=dev
 env.MONGO_INITDB_ROOT_PASSWORD=dev
@@ -293,6 +303,7 @@ MONGO_URL=mongodb://dev:dev@localhost:${mongo.port}
 ```ini
 [minio]
 image=minio/minio
+start=auto
 port.api=9000
 port.console=9001
 env.MINIO_ROOT_USER=dev
@@ -311,6 +322,7 @@ S3_SECRET_KEY=devdevdev
 ```ini
 [mailhog]
 image=mailhog/mailhog
+start=auto
 port.smtp=1025
 port.web=8025
 
@@ -325,6 +337,7 @@ MAIL_WEB_UI=http://localhost:${mailhog.port.web}
 ```ini
 [rabbitmq]
 image=rabbitmq:3-management
+start=auto
 port.amqp=5672
 port.ui=15672
 env.RABBITMQ_DEFAULT_USER=dev

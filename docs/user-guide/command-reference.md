@@ -29,7 +29,10 @@ leveled debug logging.
 
 ## `eph up [SERVICE...]`
 
-Start services. With no arguments, starts every service in the `.eph` file.
+Start services. With no arguments, starts the default set: every `start=auto`
+service (a service without `start=` counts as `auto`). A `start=manual` service
+starts only when named, by service or by `--role`; see
+[Starting only when named](eph-file.md#starting-only-when-named-start).
 Without a role graph, names select exactly those services. With roles, a name
 also pulls in every service from the roles it depends on, but not peer services
 from the named service's own role. An unknown service name is an error.
@@ -40,7 +43,8 @@ from the named service's own role. An unknown service name is an error.
 | `--skip-hooks` | Bring services up healthy but run no `pre-start` or `post-start` hooks. |
 
 ```sh
-eph up                 # all services
+eph up                 # the default set (every start=auto service)
+eph up smoke           # a start=manual service, by name
 eph up postgres redis  # just these two
 eph up --role dep      # the dep tier and its dependencies (prewarm)
 eph up --role app      # the app plus every role it depends on
@@ -421,8 +425,13 @@ eph dev --watch '**/*.go' --watch '!**/*_templ.go'   # ...but not on generated f
 
 Behavior:
 
-- With no `SERVICE`, the sole `run=` service is foregrounded; name one when
-  the file defines several. A `.eph` with no `run=` service is an error.
+- With no `SERVICE`, the sole `start=auto` `run=` service is foregrounded;
+  name one when the file defines several. A `.eph` with no `run=` service is
+  an error, and so is one whose `run=` services are all `start=manual` until
+  you name one.
+- The session brings up the default set (every `start=auto` service) plus the
+  foreground app and what it depends on. Other `start=manual` services stay
+  down.
 - **Hooks run in exactly the order `eph up` uses.** Each backing service's
   `pre-start` runs immediately before that service starts (so it can
   reference services already up); the foregrounded app's own `pre-start` runs
@@ -471,7 +480,12 @@ Running services:
 
 Stopped services:
   minio
+  smoke (start=manual)
 ```
+
+A stopped `start=manual` service is marked, since bare `eph up` leaves it
+stopped on purpose. With nothing running, it reads
+`smoke (not started, start=manual)`.
 
 The `ID:` shown is the short ID; `eph info` also shows the full SHA-256
 workspace ID. All four service types are reconciled: `image` and `dockerfile`
@@ -569,7 +583,11 @@ eph logs -n 50 postgres       # last 50 lines
   one-shot such as a migration is visible.
 - A `run` service's log file is truncated on each fresh start, so it reflects
   the current run.
-- With no `SERVICE`, every service streams concurrently, interleaved in
+- With no `SERVICE`, every `start=auto` service streams, plus each
+  `start=manual` service that has something to show (it was started, or left
+  output behind). A manual service that never started is left out, since its
+  compose file may not even interpolate without its caller's inputs.
+- With no `SERVICE`, the services stream concurrently, interleaved in
   arrival order, each line prefixed with a right-aligned, color-coded `[name]`
   tag. Lines are emitted whole, never split mid-line. Colors go only to a
   terminal and are suppressed when `NO_COLOR` is set or output is piped.
@@ -597,9 +615,12 @@ Environment variables: 3
   DATABASE_URL
   REDIS_URL
 
-Services: 2
+Services: 3
   postgres (image: postgres:16-alpine)
   redis (image: redis:7-alpine)
+  smoke (compose: smoke/compose.yaml), start=manual
+
+Started only when named (start=manual): smoke
 ```
 
 Files are listed lowest precedence first. There is one `Override:` line for

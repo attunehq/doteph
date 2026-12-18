@@ -14,7 +14,7 @@
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use eph::parser::{EphFile, ServiceSource};
+use eph::parser::{EphFile, Service, ServiceSource, StartPolicy};
 use eph::{Hooks, LogOptions, RunningService, ServiceManager, Workspace, skills};
 use std::collections::HashMap;
 use std::io::{self, IsTerminal, Write};
@@ -530,6 +530,17 @@ async fn cmd_up(services: Vec<String>, roles: Vec<String>, skip_hooks: bool) -> 
     let eph = load_eph_file(&workspace)?;
 
     let service_filter = resolve_service_selection(&eph, services, &roles, Direction::Up)?;
+    if service_filter.is_empty() && eph.default_services().is_empty() {
+        let manual: Vec<&str> = eph.manual_services().map(String::as_str).collect();
+        if !manual.is_empty() {
+            eprintln!(
+                "Every service is start=manual ({}), so nothing starts by default; \
+                 name one: `eph up <service>`",
+                manual.join(", ")
+            );
+            return Ok(());
+        }
+    }
 
     let mut manager = ServiceManager::new(workspace).await?;
 
@@ -684,6 +695,7 @@ async fn cmd_dev(
     // Decide which run= service to foreground before touching Docker, so a
     // misconfigured request fails fast with a clear message.
     let foreground = select_foreground_service(&eph, service.as_deref())?;
+    let session_services = dev_services(&eph, &foreground)?;
 
     let mut manager = ServiceManager::new(workspace).await?;
     let mut brought_up = Vec::new();
@@ -727,6 +739,7 @@ async fn cmd_dev(
                 &mut manager,
                 &eph,
                 &foreground,
+                &session_services,
                 gate_port,
                 skip_hooks,
                 &mut brought_up,
@@ -878,6 +891,7 @@ async fn dev_bring_up(
     manager: &mut ServiceManager,
     eph: &EphFile,
     foreground: &str,
+    services: &[String],
     gate_port: Option<u16>,
     skip_hooks: bool,
     brought_up: &mut Vec<String>,
@@ -886,7 +900,7 @@ async fn dev_bring_up(
     // form one lifecycle transaction so prune cannot split the environment the
     // hooks observed from the one the foreground process receives.
     let (fg, child) = manager
-        .start_dev(eph, foreground, skip_hooks, brought_up)
+        .start_dev(eph, foreground, services, skip_hooks, brought_up)
         .await?;
 
     // Seeding is done, so open the preview-facing gate. Binding $PORT here, and
@@ -1039,9 +1053,11 @@ async fn serve_port_gate(listener: tokio::net::TcpListener, app_port: u16) {
 /// Choose the `run=` service `eph dev` foregrounds.
 ///
 /// With an explicit `requested` name, that service must exist and be a `run=`
-/// service. Otherwise the sole `run=` service is used; zero or several are an
-/// error whose message tells the caller how to proceed.
+/// service, `start=manual` included. Otherwise the sole `start=auto` `run=`
+/// service is used; zero or several are an error whose message tells the
+/// caller how to proceed.
 fn select_foreground_service(eph: &EphFile, requested: Option<&str>) -> Result<String> {
+    let is_run = |svc: &Service| matches!(svc.source, ServiceSource::Command(_));
     if let Some(name) = requested {
         let service = eph
             .services
@@ -1056,18 +1072,35 @@ fn select_foreground_service(eph: &EphFile, requested: Option<&str>) -> Result<S
         return Ok(name.to_string());
     }
 
+    // Only the default set is a candidate: a start=manual service runs only
+    // when named, so `eph dev` foregrounds one only as `eph dev <service>`.
     let run_services: Vec<&String> = eph
         .services
         .iter()
-        .filter(|(_, svc)| matches!(svc.source, ServiceSource::Command(_)))
+        .filter(|(_, svc)| is_run(svc) && svc.start == StartPolicy::Auto)
         .map(|(name, _)| name)
         .collect();
 
     match run_services.as_slice() {
-        [] => anyhow::bail!(
-            "`eph dev` foregrounds a run= service, but this .eph defines none \
-             (add a [service] with run=)"
-        ),
+        [] => {
+            let manual: Vec<&str> = eph
+                .services
+                .iter()
+                .filter(|(_, svc)| is_run(svc))
+                .map(|(name, _)| name.as_str())
+                .collect();
+            if manual.is_empty() {
+                anyhow::bail!(
+                    "`eph dev` foregrounds a run= service, but this .eph defines none \
+                     (add a [service] with run=)"
+                );
+            }
+            anyhow::bail!(
+                "this .eph's run= services are all start=manual ({}); name the one to \
+                 foreground: `eph dev <service>`",
+                manual.join(", ")
+            )
+        }
         [only] => Ok((*only).to_string()),
         many => {
             let names = many
@@ -1081,6 +1114,21 @@ fn select_foreground_service(eph: &EphFile, requested: Option<&str>) -> Result<S
             )
         }
     }
+}
+
+/// The services an `eph dev` session runs, in bring-up order: the default set
+/// plus the foreground and what it depends on (the same expansion as `eph up
+/// <foreground>`), so foregrounding a `start=manual` app still brings up its
+/// dependency roles.
+fn dev_services(eph: &EphFile, foreground: &str) -> Result<Vec<String>> {
+    let needed = resolve_service_selection(eph, vec![foreground.to_string()], &[], Direction::Up)?;
+    let defaults = eph.default_services();
+    Ok(eph
+        .start_order()
+        .into_iter()
+        .filter(|name| defaults.contains(name) || needed.contains(*name))
+        .cloned()
+        .collect())
 }
 
 /// The stop signals `eph dev` honors, listened for once for the whole session.
@@ -1171,8 +1219,11 @@ async fn cmd_status() -> Result<()> {
         println!("No services running");
         println!();
         println!("Defined services:");
-        for name in eph.services.keys() {
-            println!("  {} (stopped)", name);
+        for (name, svc) in &eph.services {
+            match svc.start {
+                StartPolicy::Auto => println!("  {} (stopped)", name),
+                StartPolicy::Manual => println!("  {} (not started, start=manual)", name),
+            }
         }
     } else {
         println!("Running services:");
@@ -1207,7 +1258,10 @@ async fn cmd_status() -> Result<()> {
             println!();
             println!("Stopped services:");
             for name in stopped {
-                println!("  {}", name);
+                match eph.services[name].start {
+                    StartPolicy::Auto => println!("  {}", name),
+                    StartPolicy::Manual => println!("  {} (start=manual)", name),
+                }
             }
         }
     }
@@ -1343,9 +1397,17 @@ async fn cmd_logs(service: Option<String>, follow: bool, tail: Option<usize>) ->
     }
 
     // No service: stream every service interleaved, prefixing each line with a
-    // `[name]` tag the way `docker compose logs` does. Sort the names so tag
-    // colors and column width are stable across runs regardless of map order.
-    let mut names: Vec<String> = eph.services.keys().cloned().collect();
+    // `[name]` tag the way `docker compose logs` does. A start=manual service
+    // joins only once it has something to show: asking a never-started one
+    // fails, and a compose file may not even interpolate without the inputs
+    // its caller provides. Sort the names so tag colors and column width are
+    // stable across runs regardless of map order.
+    let mut names = Vec::with_capacity(eph.services.len());
+    for (name, svc) in &eph.services {
+        if svc.start == StartPolicy::Auto || manager.has_logs(name, svc)? {
+            names.push(name.clone());
+        }
+    }
     names.sort();
 
     // Right-align every tag to the widest one so the log text lines up, and color
@@ -1461,9 +1523,13 @@ async fn cmd_check() -> Result<()> {
             ServiceSource::Compose(path) => format!("compose: {}", path),
             ServiceSource::Command(cmd) => format!("command: {}", cmd),
         };
+        let start = match svc.start {
+            StartPolicy::Auto => String::new(),
+            StartPolicy::Manual => ", start=manual".to_string(),
+        };
         match &svc.role {
-            Some(role) => println!("  {} [{}] ({})", name, role, source),
-            None => println!("  {} ({})", name, source),
+            Some(role) => println!("  {} [{}] ({}){}", name, role, source, start),
+            None => println!("  {} ({}){}", name, source, start),
         }
     }
 
@@ -1471,9 +1537,19 @@ async fn cmd_check() -> Result<()> {
     // dependency-vs-app split (and what `--role` will select) is visible at a
     // glance without running Docker.
     if eph.roles_order.is_some() {
-        let order: Vec<&str> = eph.start_order().iter().map(|s| s.as_str()).collect();
+        let order: Vec<&str> = eph.default_services().iter().map(|s| s.as_str()).collect();
         println!();
         println!("Bring-up order: {}", order.join(", "));
+    }
+    let manual: Vec<&str> = eph.manual_services().map(String::as_str).collect();
+    if !manual.is_empty() {
+        if eph.roles_order.is_none() {
+            println!();
+        }
+        println!(
+            "Started only when named (start=manual): {}",
+            manual.join(", ")
+        );
     }
 
     Ok(())

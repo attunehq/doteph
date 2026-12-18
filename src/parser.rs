@@ -250,6 +250,28 @@ impl EphFile {
         }
     }
 
+    /// The services a bare `eph up` or `eph dev` brings up: every
+    /// `start=auto` service, in [`start_order`](Self::start_order).
+    ///
+    /// The parser guarantees no `start=auto` service's role depends on a role
+    /// holding a `start=manual` service, so this set is closed under role
+    /// dependencies.
+    #[must_use]
+    pub fn default_services(&self) -> Vec<&String> {
+        self.start_order()
+            .into_iter()
+            .filter(|name| self.services[*name].start == StartPolicy::Auto)
+            .collect()
+    }
+
+    /// The `start=manual` services, in declaration order.
+    pub fn manual_services(&self) -> impl Iterator<Item = &String> {
+        self.services
+            .iter()
+            .filter(|(_, service)| service.start == StartPolicy::Manual)
+            .map(|(name, _)| name)
+    }
+
     /// The service names to bring up for `eph up --role=<roles>`: every service
     /// whose role is in the forward (dependency) closure of `roles`, returned in
     /// bring-up order.
@@ -332,6 +354,9 @@ pub struct Service {
     /// invariant, so a `Service` seen at runtime is either wholly unclassified or
     /// part of a fully specified role graph.
     pub role: Option<String>,
+    /// Whether a bare `eph up` / `eph dev` starts this service (`start=` in the
+    /// `.eph` file). See [`StartPolicy`].
+    pub start: StartPolicy,
     /// How to start this service
     pub source: ServiceSource,
     /// Port mappings (container ports that will be mapped to random host ports)
@@ -401,6 +426,43 @@ impl CommandOverride {
     #[must_use]
     pub fn argv(&self) -> &[String] {
         &self.0
+    }
+}
+
+/// When a service starts: with the default set, or only when asked for.
+///
+/// Written `start=auto` or `start=manual`. Leaving `start=` out means `auto`;
+/// the docs write it on every service anyway so a reader never has to know the
+/// default.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StartPolicy {
+    /// Part of the default set: bare `eph up`, `eph dev`, and bare `eph logs`
+    /// include it.
+    #[default]
+    Auto,
+    /// Started only when named, by service (`eph up smoke`) or role
+    /// (`eph up --role smoke`). For stacks that need inputs only a script
+    /// provides, such as an image under test.
+    Manual,
+}
+
+impl StartPolicy {
+    /// The value as written in a `.eph` file.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Manual => "manual",
+        }
+    }
+
+    fn parse(value: &str, loc: &Loc) -> Result<Self> {
+        match value {
+            "auto" => Ok(Self::Auto),
+            "manual" => Ok(Self::Manual),
+            other => bail!("invalid start '{other}' at {loc}: expected `auto` or `manual`"),
+        }
     }
 }
 
@@ -493,7 +555,7 @@ impl PortMapping {
 // ============================================================================
 
 /// The names of every property a service section accepts, for error messages.
-const KNOWN_PROPERTIES: &str = "image, dockerfile, compose, run, role, command, port, \
+const KNOWN_PROPERTIES: &str = "image, dockerfile, compose, run, start, role, command, port, \
      port.<name>, expose.<name>, env.<KEY>, volume, pre-start, post-start, pre-stop, \
      post-stop, pre-clean, post-clean, healthcheck, ready-timeout, context";
 
@@ -1100,6 +1162,7 @@ struct ServiceBuilder {
     /// Where the section and each property came from, for diagnostics.
     locs: SectionLocs,
     role: Option<String>,
+    start: Option<StartPolicy>,
     source: Option<ServiceSource>,
     ports: Vec<PortMapping>,
     /// Ports declared with `expose.<name>=`, kept separate from `ports` until
@@ -1240,6 +1303,7 @@ impl ServiceBuilder {
         Ok(Service {
             name: self.name,
             role: self.role,
+            start: self.start.unwrap_or_default(),
             source,
             ports,
             env: self.env,
@@ -1627,6 +1691,36 @@ fn validate_roles(
     // Reject cycles up front so `topo_roles` is infallible everywhere else.
     order.topo_roles()?;
 
+    // A `start=auto` service needs every role its own role depends on, so a
+    // bare `eph up` would have to start a `start=manual` service in one of
+    // them, and the flag would silently do nothing. Reject the file instead.
+    for (service, _) in services_with_locs().filter(|(s, _)| s.start == StartPolicy::Auto) {
+        let role = service.role.as_ref().expect("checked above");
+        // The closure of the role's dependencies, which excludes the role
+        // itself: an acyclic graph never leads back to it.
+        let dependency_roles = order.forward_closure(&order.deps[role])?;
+        if let Some((manual, manual_locs)) = services_with_locs().find(|(s, _)| {
+            s.start == StartPolicy::Manual
+                && s.role
+                    .as_ref()
+                    .is_some_and(|r| dependency_roles.contains(r))
+        }) {
+            bail!(
+                "service '{}' starts automatically, but its role '{}' depends on role \
+                 '{}', which holds `start=manual` service '{}' (at {}); a bare `eph up` \
+                 would have to start it anyway. Set `start=manual` on '{}' too, or move \
+                 '{}' to a role that no automatic service depends on",
+                service.name,
+                role,
+                manual.role.as_ref().expect("checked above"),
+                manual.name,
+                manual_locs.of("start"),
+                service.name,
+                manual.name
+            );
+        }
+    }
+
     Ok(())
 }
 
@@ -1975,6 +2069,7 @@ fn parse_service_property(
             | "dockerfile"
             | "compose"
             | "run"
+            | "start"
             | "role"
             | "command"
             | "volume"
@@ -2003,6 +2098,12 @@ fn parse_service_property(
         "compose" => set_source(service, ServiceSource::Compose(value.to_string()), loc)?,
         // Shell command to run (non-Docker)
         "run" => set_source(service, ServiceSource::Command(value.to_string()), loc)?,
+        // Whether bare `eph up` / `eph dev` start it (see `StartPolicy`).
+        "start" => {
+            let v = StartPolicy::parse(value, loc)?;
+            let name = service.name.clone();
+            set_once(&mut service.start, v, key, &name, loc, service.locs.of(key))?;
+        }
         // The role this service belongs to (see `Service::role`).
         "role" => {
             let v = value.to_string();
@@ -4191,5 +4292,88 @@ port.api=5000
             env_pairs(&eph),
             [("A", "linux-env"), ("C", "linux-env"), ("B", "linux")]
         );
+    }
+
+    // ------------------------------------------------------------------------
+    // start=auto|manual
+    // ------------------------------------------------------------------------
+
+    /// The issue #185 shape: a dev stack plus a smoke stack that only a script
+    /// starts.
+    const SMOKE_FILE: &str = "[roles_order]\ndep=\napp=dep\nsmoke=\n\n\
+        [postgres]\nimage=postgres:16\nstart=auto\nrole=dep\n\n\
+        [web]\nrun=serve\nrole=app\n\n\
+        [smoke]\ncompose=smoke/compose.yaml\nstart=manual\nrole=smoke\n";
+
+    #[test]
+    fn start_defaults_to_auto_and_parses_both_values() {
+        let eph = parse(SMOKE_FILE).unwrap();
+        assert_eq!(eph.services["postgres"].start, StartPolicy::Auto);
+        assert_eq!(eph.services["web"].start, StartPolicy::Auto);
+        assert_eq!(eph.services["smoke"].start, StartPolicy::Manual);
+    }
+
+    #[test]
+    fn the_default_set_leaves_out_manual_services() {
+        let eph = parse(SMOKE_FILE).unwrap();
+        assert_eq!(eph.default_services(), ["postgres", "web"]);
+        assert_eq!(eph.manual_services().collect::<Vec<_>>(), ["smoke"]);
+        // Naming the role still selects the manual service.
+        assert_eq!(
+            eph.services_for_roles_up(&["smoke".to_string()]).unwrap(),
+            ["smoke"]
+        );
+    }
+
+    #[test]
+    fn start_rejects_unknown_empty_and_duplicate_values() {
+        let err = parse("[web]\nrun=serve\nstart=never\n").unwrap_err();
+        assert!(
+            err.to_string().contains("expected `auto` or `manual`"),
+            "{err}"
+        );
+        let err = parse("[web]\nrun=serve\nstart=Manual\n").unwrap_err();
+        assert!(
+            err.to_string().contains("expected `auto` or `manual`"),
+            "{err}"
+        );
+        let err = parse("[web]\nrun=serve\nstart=\n").unwrap_err();
+        assert!(err.to_string().contains("empty value for 'start'"), "{err}");
+        let err = parse("[web]\nrun=serve\nstart=auto\nstart=manual\n").unwrap_err();
+        assert!(err.to_string().contains("duplicate 'start'"), "{err}");
+    }
+
+    #[test]
+    fn an_auto_service_cannot_depend_on_a_role_holding_a_manual_service() {
+        // `app` depends on `dep` through `cache`, and `dep` holds a manual
+        // service, so a bare `eph up` of `web` would have to start it.
+        let input = "[roles_order]\ndep=\ncache=dep\napp=cache\n\n\
+            [db]\nimage=postgres:16\nstart=manual\nrole=dep\n\n\
+            [redis]\nimage=redis:7\nstart=manual\nrole=cache\n\n\
+            [web]\nrun=serve\nstart=auto\nrole=app\n";
+        let err = parse(input).unwrap_err().to_string();
+        assert!(err.contains("service 'web' starts automatically"), "{err}");
+        assert!(err.contains("`start=manual` service"), "{err}");
+    }
+
+    #[test]
+    fn manual_services_may_share_a_role_or_depend_on_auto_roles() {
+        // A manual service beside an auto one in the same role, and a manual
+        // role depending on an auto one, are both fine: nothing automatic
+        // needs the manual services.
+        let input = "[roles_order]\ndep=\napp=dep\nsmoke=app\n\n\
+            [db]\nimage=postgres:16\nstart=auto\nrole=dep\n\n\
+            [web]\nrun=serve\nstart=auto\nrole=app\n\n\
+            [admin]\nrun=serve-admin\nstart=manual\nrole=app\n\n\
+            [smoke]\nrun=smoke\nstart=manual\nrole=smoke\n";
+        let eph = parse(input).unwrap();
+        assert_eq!(eph.default_services(), ["db", "web"]);
+    }
+
+    #[test]
+    fn a_local_layer_can_flip_start() {
+        let eph = layered(SMOKE_FILE, "[smoke]\nstart=auto\n").unwrap();
+        assert_eq!(eph.services["smoke"].start, StartPolicy::Auto);
+        assert_eq!(eph.default_services(), ["postgres", "web", "smoke"]);
     }
 }

@@ -23,6 +23,7 @@ APP_ENV=development
 # A service definition
 [postgres]
 image=postgres:16-alpine
+start=auto
 port=5432
 env.POSTGRES_USER=dev
 
@@ -130,6 +131,7 @@ variable is legal in exactly two places:
   ```ini
   [postgres]
   image=postgres:16-alpine
+  start=auto
   port=5432
 
   [env]
@@ -137,6 +139,7 @@ variable is legal in exactly two places:
 
   [redis]
   image=redis:7-alpine
+  start=auto
   port=6379
 
   [env]
@@ -156,6 +159,7 @@ APP_ENV=development
 
 [postgres]
 image=postgres:16-alpine
+start=auto
 port=5432
 
 [env]
@@ -176,6 +180,7 @@ env-file=.env
 
 [postgres]
 image=postgres:16-alpine
+start=auto
 port=5432
 
 [env]
@@ -242,6 +247,7 @@ A service is a `[bracketed]` section followed by its properties:
 ```ini
 [redis]
 image=redis:7-alpine
+start=auto
 port=6379
 healthcheck=redis-cli ping
 ```
@@ -284,6 +290,7 @@ service metadata and are rejected in top-level variables, `[env]`, and
 | `context=` | no | Build context for `dockerfile=` (defaults to the Dockerfile's directory). Illegal with every other source. |
 | `compose=` | no | Path to a Docker Compose file to delegate to. |
 | `run=` | no | Shell command for a non-Docker service. |
+| `start=` | no | `auto` or `manual`: whether bare `eph up` and `eph dev` start this service. Omitting it means `auto`; write it anyway so readers never have to know the default. See [Starting only when named](#starting-only-when-named-start). |
 | `role=` | no | The role (tier) this service belongs to; a free-form name you choose, such as `dep` or `app`. See [Roles and ordering](#roles-and-ordering). |
 | `command=` | no | Override the container's default command. Only legal for `image=`/`dockerfile=` services: a `run=` service's command *is* its `run=` value, and a compose service's command lives in the compose file, so `command=` there is a parse error. |
 | `port=` | no (one per service) | A container port to publish on a random host port. For `run=` services, `port=auto` makes eph allocate the port (see [Running Your App](run-your-app.md#portauto)). Illegal on `compose=` services; use `expose.<name>=` there instead. |
@@ -326,6 +333,7 @@ container variable to the empty string is a real thing to want.
 ```ini
 [redis]
 image=redis:7-alpine
+start=auto
 port=6379
 ```
 
@@ -334,6 +342,7 @@ port=6379
 ```ini
 [minio]
 image=minio/minio
+start=auto
 port.api=9000
 port.console=9001
 command=server /data --console-address ":9001"
@@ -389,6 +398,7 @@ the service as started (and before any `post-start` hooks run):
 ```ini
 [postgres]
 image=postgres:16-alpine
+start=auto
 healthcheck=pg_isready -U dev
 ready-timeout=30
 ```
@@ -429,6 +439,7 @@ in order:
 ```ini
 [api]
 run=./bin/server
+start=auto
 port=auto
 # Codegen the server needs to compile, before it boots.
 pre-start=go generate ./...
@@ -441,6 +452,7 @@ post-clean=./scripts/reinitialize-local-state.sh
 
 [postgres]
 image=postgres:16-alpine
+start=auto
 env.POSTGRES_USER=dev
 healthcheck=pg_isready -U dev
 post-start=psql "$DATABASE_URL" -f schema.sql
@@ -571,11 +583,13 @@ roles_order=dep,app
 
 [postgres]
 image=postgres:16-alpine
+start=auto
 role=dep
 port=5432
 
 [web]
 run=npm run dev
+start=auto
 role=app
 port=auto
 ```
@@ -595,7 +609,10 @@ parse time (by `eph check` and before any `eph up`):
 - every service's role is listed in `roles_order`;
 - every role in `roles_order` is backed by at least one service;
 - every dependency edge names a known role;
-- the role graph is acyclic.
+- the role graph is acyclic;
+- no `start=auto` service's role depends, directly or through other roles, on
+  a role holding a `start=manual` service (see
+  [Starting only when named](#starting-only-when-named-start)).
 
 A violation is a hard parse error naming the offending service or role, so a
 half-specified graph never reaches `eph up`.
@@ -653,6 +670,75 @@ The implicit "`run=` services start last" heuristic does not apply. A
 it, exactly where the graph places it. The role, not the source type, decides
 order.
 
+## Starting only when named: `start=`
+
+Every service declares when it starts. `start=auto` puts it in the **default
+set**: what a bare `eph up` and `eph dev` bring up. `start=manual` keeps it out;
+it starts only when you name it, by service (`eph up smoke`) or by role
+(`eph up --role smoke`). Leaving `start=` out means `auto`, but write it on
+every service: a reader then sees at a glance which services a bare `eph up`
+touches, without knowing the default.
+
+Use `start=manual` for a stack that needs inputs only a script provides (an
+image under test, a CI-only credential) or a heavy tier you rarely want. An
+image smoke test, kept beside the everyday dev stack:
+
+```ini
+[roles_order]
+dep=
+app=dep
+smoke=
+
+[postgres]
+image=postgres:16
+start=auto
+role=dep
+port=5432
+env.POSTGRES_PASSWORD=dev
+
+[web]
+run=python3 -m http.server "$PORT"
+start=auto
+role=app
+port=auto
+env.PORT=${web.port}
+
+# Only the smoke script starts this, with APP_IMAGE set:
+#   APP_IMAGE=myapp:test eph up smoke
+[smoke]
+compose=smoke/compose.yaml
+start=manual
+role=smoke
+expose.app=app:8080
+```
+
+What `start=manual` changes:
+
+- **`eph up`** with no arguments starts the default set only. If every service
+  is `start=manual`, it starts nothing and says so.
+- **`eph dev`** brings up the default set, plus the foreground app and what it
+  depends on. With no SERVICE it picks from the `start=auto` `run=` services
+  only, so `eph dev <service>` is how you foreground a manual one.
+- **`eph logs`** with no SERVICE leaves out a manual service until it has
+  something to show (it was started, or left output behind).
+- **`eph status`** lists a stopped manual service as
+  `smoke (start=manual)`, and `eph check` marks it and lists the manual services
+  apart from the bring-up order.
+- **`eph down`, `eph clean`, and `eph system prune`** are unchanged: they work
+  from what is recorded as running, so a manual service you started is stopped
+  like any other.
+
+In role ordering, naming a service still brings up its dependency roles. So a
+`start=auto` service cannot depend on a role holding a `start=manual` service:
+bare `eph up` would have to start the manual service anyway, and the flag would
+silently do nothing. The parser rejects that file, naming both services. A
+manual service may share a role with automatic ones, as long as no automatic
+service's role depends on that role, and a manual role may depend on automatic
+ones (`smoke=app` is fine).
+
+`start=` merges like any other property, so a `.eph.local` can flip a service
+for one checkout (`[smoke]` / `start=auto`).
+
 ## Interpolation
 
 Top-level environment variable values, and a service's `env.<KEY>=` values,
@@ -661,10 +747,12 @@ may reference other services:
 ```ini
 [postgres]
 image=postgres:16-alpine
+start=auto
 port=5432
 
 [minio]
 image=minio/minio
+start=auto
 port.api=9000
 
 [env]
@@ -766,6 +854,7 @@ Committed `.eph`:
 ```ini
 [postgres]
 image=postgres:16-alpine
+start=auto
 port=5432
 
 [env]
@@ -781,6 +870,7 @@ volume=./local-seed:/docker-entrypoint-initdb.d
 
 [mailpit]
 image=axllent/mailpit:latest
+start=auto
 port=8025
 
 [env]
@@ -894,10 +984,12 @@ Committed `.eph`:
 ```ini
 [api]
 run=./scripts/serve.sh
+start=auto
 port=auto
 
 [postgres]
 image=postgres:16-alpine
+start=auto
 port=5432
 ```
 
@@ -906,6 +998,7 @@ Committed `.eph.windows`:
 ```ini
 [api]
 run=scripts\serve.cmd
+start=auto
 ```
 
 On Windows, `api` runs `scripts\serve.cmd`; everywhere else it runs
@@ -942,6 +1035,7 @@ workspace.
 
 [postgres]
 image=postgres:16-alpine
+start=auto
 port=5432
 env.POSTGRES_USER=app
 env.POSTGRES_PASSWORD=dev
@@ -953,11 +1047,13 @@ post-start=npm run db:seed
 
 [redis]
 image=redis:7-alpine
+start=auto
 port=6379
 healthcheck=redis-cli ping
 
 [minio]
 image=minio/minio
+start=auto
 port.api=9000
 port.console=9001
 env.MINIO_ROOT_USER=dev
@@ -967,6 +1063,7 @@ volume=minio-data:/data
 
 [mailhog]
 image=mailhog/mailhog
+start=auto
 port.smtp=1025
 port.web=8025
 

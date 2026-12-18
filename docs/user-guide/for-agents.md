@@ -29,7 +29,7 @@ eph status       # what is currently running, with ports
 ## Core loop
 
 ```sh
-eph up                       # start all services (idempotent, waits for health)
+eph up                       # start the default set (start=auto; idempotent, waits for health)
 eph env -f json              # machine-readable resolved env vars (stdout)
 eval "$(eph env)"            # load resolved env into the shell
 eph down                     # stop (keep containers + data)
@@ -108,14 +108,14 @@ for the full write-up.
 
 | Command | Effect |
 |---------|--------|
-| `eph up [svc...] [--role R]...` | Start all / selected services. In roles mode, a positional service also selects the dependency roles below its role, without selecting peer services in its own role. `--role R` (repeatable) selects the whole role plus its dependency closure. Runs each selected service's `pre-start` just before creation, pulls/builds, waits for health, then runs every selected `post-start`. Both hook kinds run on **every** `eph up`; a failing hook aborts the `up`. `--skip-hooks` skips both. Serializes with any other `eph up`/`down`/`clean` in the workspace. |
+| `eph up [svc...] [--role R]...` | Start the default set (every `start=auto` service) / selected services. A `start=manual` service starts only when named or selected by `--role`. In roles mode, a positional service also selects the dependency roles below its role, without selecting peer services in its own role. `--role R` (repeatable) selects the whole role plus its dependency closure. Runs each selected service's `pre-start` just before creation, pulls/builds, waits for health, then runs every selected `post-start`. Both hook kinds run on **every** `eph up`; a failing hook aborts the `up`. `--skip-hooks` skips both. Serializes with any other `eph up`/`down`/`clean` in the workspace. |
 | `eph down [--rm \| -r] [svc...] [--role R]...` | Stop all / selected services. In roles mode, a positional service also selects the dependent roles above its role, without selecting peer services in its own role. `--role R` selects the whole role plus all dependent roles. `--rm` also removes containers. Compose is always fully torn down. Runs `pre-stop` before each stop and `post-stop` after; failures abort. A bare `eph down` also tears down services remembered in state but removed or renamed in `.eph`. |
 | `eph clean` | Full reset: remove containers + named volumes + state. Deletes data. Also sweeps recorded-but-renamed/deleted services and any leftover `eph-<short_id>-*` container/volume Docker still has. Prints **measured** counts (what was actually stopped/removed, not what is declared); a never-started workspace reports zeros. For each declared service, runs `pre-clean`, its `pre-stop`/`post-stop` teardown hooks, removes managed volumes, then runs `post-clean`. Clean hooks run for already-stopped services; a clean hook whose env cannot resolve (a referenced service never got a port) is skipped with a warning; `--skip-hooks` bypasses every hook. |
 | `eph system ls` | List every recorded workspace, oldest first: path state, last seen, live `run=` processes, running/total containers, volumes, and branch merge status. Read-only. |
 | `eph system prune [--force] [--compatibility-v042] [--force-non-empty] [--force-live] [--idle DURATION] [--merged] [--yolo] [-y\|--yes]` | Global prune of resources whose recorded workspace path is missing, empty, or has no `.eph` file. `--idle 2d` also selects workspaces no eph command touched for 2 days; `--merged` selects clean worktrees whose branch is merged into the default branch; `--force-non-empty` selects every path that still contains files. Verifies `run=` process identity before killing a PID; warns and skips when it cannot. Orphaned `run=` processes are terminated with the workspace; a running container requires `--force-live` (so does a live `run=` process under `--force-non-empty`). `--force` enables every override; `--yolo` is the start-of-day sweep (`--merged --idle 12h --force-live`). Every run prints what it would remove, then confirms before deleting unless `--yes` is passed or nothing would be removed. When stdin is not a terminal it cannot ask, so without `--yes` it prints the preview and exits successfully. Workspaces that exist and were not selected are listed under "Kept" with the `ls` columns. |
-| `eph dev [svc] [--clean] [--watch GLOB]... [--skip-hooks]` | Foreground the stack for a preview server: up + seed + foreground the `run=` app; teardown of what it started on stop. Hooks are interleaved exactly like `eph up` (each backing service's `pre-start` runs right before it starts, the foreground app's `pre-start` runs right before it starts, then every service's `post-start` runs once everything is up). Final teardown uses stop hooks by default and adds clean hooks under `--clean`; `--skip-hooks` skips every applicable phase. |
+| `eph dev [svc] [--clean] [--watch GLOB]... [--skip-hooks]` | Foreground the stack for a preview server: up (the default set, plus the foreground app's dependencies) + seed + foreground the `run=` app (with no svc, the sole `start=auto` one); teardown of what it started on stop. Hooks are interleaved exactly like `eph up` (each backing service's `pre-start` runs right before it starts, the foreground app's `pre-start` runs right before it starts, then every service's `post-start` runs once everything is up). Final teardown uses stop hooks by default and adds clean hooks under `--clean`; `--skip-hooks` skips every applicable phase. |
 | `eph run <cmd>...` | Run a command in the workspace root with resolved env + `EPH_*` metadata. Refuses to launch if any top-level reference is unresolved. Every token after `run` belongs to the command, including flag-shaped tokens; no `--` is needed. Exits with the child's native status. |
-| `eph logs [svc] [-f] [-n N]` | Show logs. No svc: all services interleaved, each line tagged `[name]`. One svc: raw. Works even for stopped services. `-f` follows. |
+| `eph logs [svc] [-f] [-n N]` | Show logs. No svc: every `start=auto` service, plus `start=manual` ones that have run, interleaved, each line tagged `[name]`. One svc: raw. Works even for stopped services. `-f` follows. |
 | `eph status` | Running services and ports. |
 | `eph env [-f export\|fish\|powershell\|json]` | Print resolved top-level env vars. Unresolved shell variables are explicitly unset before the emitted script fails; JSON omits them. Both forms warn on stderr and exit non-zero. `--format json` keys follow declaration order. |
 | `eph check` | Validate `.eph` (no Docker). |
@@ -145,6 +145,7 @@ them.
 ```ini
 [postgres]
 image=postgres:16-alpine
+start=auto
 port=5432
 env.POSTGRES_USER=dev
 volume=pgdata:/var/lib/postgresql/data
@@ -201,6 +202,7 @@ See [Importing a `.env` file](eph-file.md#importing-a-env-file-env-file).
 | `port=` / `port.<name>=` | Single / named ports. `auto` is valid for `run=` services only. Illegal on `compose=` (use `expose.<name>=`). |
 | `env.<KEY>=` | Service env (not shell env). One value per distinct `KEY`. May contain `${service.property}`, resolved against running services for every source (`image`, `dockerfile`, `compose`, `run`) at the moment that service starts. |
 | `volume=` | `name:/path` = named volume; `./host:/path` or `/abs:/path` = bind mount. Repeatable; only legal for `image=` and `dockerfile=`. |
+| `start=` | `auto` or `manual`. Write it on every service. `manual` keeps the service out of bare `eph up`, `eph dev`, and `eph logs`; naming it or its role starts it. Omitted means `auto`. A `start=auto` service's role may not depend on a role holding a `start=manual` service (parse error). |
 | `role=` | Tier name for roles mode; requires a `roles_order` listing every role. |
 | `command=` | Override container CMD (shell-word split, no shell). Only legal for `image=`/`dockerfile=`; a parse error on `run=`/`compose=`. |
 | `healthcheck=` | image/dockerfile: no shell. run/compose: platform shell (`sh -c` / `cmd /C`). |
