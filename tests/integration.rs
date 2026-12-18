@@ -3307,6 +3307,49 @@ port=6379
     ws.eph_ok(&["down"]).await;
 }
 
+// A compose file can require a variable that only the service's `env.X`
+// supplies. `eph up` exports it to `docker compose`; `eph logs` must too, or
+// compose fails to interpolate the file and the logs of a healthy stack are
+// unreadable, for one service and for all of them.
+#[tokio::test]
+async fn logs_passes_env_to_compose() {
+    let ws = TestWorkspace::new(
+        "[stack]\ncompose=compose.yaml\nenv.BOX_IMAGE=alpine:3.21\nenv.BOX_MARKER=compose-env-marker\n",
+    );
+    ws.write_file(
+        "compose.yaml",
+        r#"services:
+  box:
+    image: ${BOX_IMAGE:?set BOX_IMAGE}
+    command: ["sh", "-c", "echo ${BOX_MARKER:?set BOX_MARKER}; sleep 300"]
+"#,
+    );
+    ws.eph_ok(&["up"]).await;
+
+    let single = common::retry_until(Duration::from_secs(10), || async {
+        let out = ws.eph(&["logs", "stack"]).await;
+        let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+        if out.status.success() && stdout.contains("compose-env-marker") {
+            Ok(stdout)
+        } else {
+            Err(format!(
+                "stdout: {stdout}\nstderr: {}",
+                String::from_utf8_lossy(&out.stderr)
+            ))
+        }
+    })
+    .await;
+    assert!(single.is_ok(), "eph logs stack: {single:?}");
+
+    let all = ws.eph_ok(&["logs"]).await;
+    assert!(
+        all.contains("[stack] compose-env-marker"),
+        "bare eph logs should read the compose stack:\n{all}"
+    );
+
+    ws.clean().await;
+}
+
 // `eph logs` with no SERVICE prefixes every line with a `[name]` tag.
 #[tokio::test]
 async fn logs_all_services_tags_each_line() {
