@@ -337,6 +337,26 @@ impl Workspace {
     pub fn log_file_path(&self, service: &str) -> Result<PathBuf> {
         Ok(self.logs_dir()?.join(format!("{service}.log")))
     }
+
+    /// Get the path where a Docker- or compose-backed service's output is saved
+    /// when its start fails.
+    ///
+    /// This is `<state_dir>/logs/failed-starts/<service>.log`. A failed start is
+    /// torn down before `eph up` returns, and its container logs go with it, so
+    /// eph copies them here first; `eph logs <service>` reads this file until
+    /// the service next starts. It sits apart from the `run=` capture files so
+    /// a service that changes source type never shows the other kind's output.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the platform's local data directory cannot be
+    /// determined (see [`state_dir`](Self::state_dir)).
+    pub fn failed_start_log_path(&self, service: &str) -> Result<PathBuf> {
+        Ok(self
+            .logs_dir()?
+            .join("failed-starts")
+            .join(format!("{service}.log")))
+    }
 }
 
 /// The configuration files a workspace at `dir` loads on this host, lowest

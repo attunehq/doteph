@@ -102,7 +102,9 @@ When the fingerprint differs, eph tears down the recorded resource through its
 backend type and creates the requested one. This applies to stopped resources
 and to source changes such as `run=` to `image=`. A state record without a
 fingerprint is reconciled rather than trusted. Reused services rerun their
-declared health check, and a failed start is removed before `up` returns.
+declared health check, and a failed start is removed before `up` returns. Its
+output is saved first; `eph logs <service>` shows it until the service next
+starts.
 
 ## `compose=`: delegate to Docker Compose
 

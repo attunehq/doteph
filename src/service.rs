@@ -870,6 +870,15 @@ impl Drop for ForegroundProcessGuard {
     }
 }
 
+/// The most lines saved per container when a Docker- or compose-backed start
+/// fails. Enough for any startup error; bounded so a chatty container cannot
+/// fill the disk or slow the failure path.
+const FAILED_START_LOG_LINES: u32 = 2000;
+
+/// How long saving a failed start's output may take before eph gives up on it
+/// and reports the original error without it.
+const FAILED_START_LOG_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Substrings (matched case-insensitively against a dead process's captured log)
 /// that indicate it failed because its port was already taken. Covers the common
 /// runtimes' phrasings: Node's `EADDRINUSE`, libc's "address already in use"
@@ -2319,6 +2328,7 @@ impl ServiceManager {
                 self.run_service_pre_start(eph, &resolved, service).await?;
             }
             let result = self.create_service(name, service, eph, &resolved).await?;
+            self.clear_failed_start_output(name);
             // Persist after every service, not once at the end: if a later
             // target's pre-start hook or creation fails, `eph up` exits with
             // this in-memory state discarded, and anything not yet on disk is
@@ -2733,12 +2743,150 @@ impl ServiceManager {
         self.state.save(&self.workspace).await
     }
 
-    /// Remove a backend that failed readiness and make that cleanup durable.
-    async fn discard_failed_start(&mut self, name: &str, backend: &Backend) -> Result<()> {
-        self.discard_backend(name, backend).await?;
-        self.state.services.remove(name);
-        self.state.service_configs.remove(name);
-        self.state.save(&self.workspace).await
+    /// Tear down a start that failed and return the error to report.
+    ///
+    /// Before removing a Docker- or compose-backed backend, save what its
+    /// containers printed (see [`save_failed_start_output`]), since removal
+    /// takes their logs with it and a failed start is when they matter most.
+    /// Then remove the backend and make that cleanup durable, so the next `up`
+    /// cannot adopt a broken leftover. Neither a failed save nor a failed
+    /// cleanup replaces `error`; each is added to it as context.
+    ///
+    /// [`save_failed_start_output`]: Self::save_failed_start_output
+    async fn fail_start(
+        &mut self,
+        name: &str,
+        backend: &Backend,
+        mut error: anyhow::Error,
+    ) -> anyhow::Error {
+        let saved = self.save_failed_start_output(name, backend).await;
+
+        let cleanup: Result<()> = async {
+            self.discard_backend(name, backend).await?;
+            self.state.services.remove(name);
+            self.state.service_configs.remove(name);
+            self.state.save(&self.workspace).await
+        }
+        .await;
+        if let Err(cleanup_error) = cleanup {
+            error = error.context(format!(
+                "also failed to remove service '{name}' after its failed start: {cleanup_error:#}"
+            ));
+        }
+
+        match saved {
+            Ok(true) => error.context(format!(
+                "service '{name}' failed to start; its output was saved, see `eph logs {name}`"
+            )),
+            Ok(false) => error,
+            Err(save_error) => error.context(format!(
+                "service '{name}' failed to start, and its output could not be saved: {save_error:#}"
+            )),
+        }
+    }
+
+    /// Copy the output of a failed Docker- or compose-backed start to
+    /// [`Workspace::failed_start_log_path`], returning whether anything was
+    /// saved. `run=` services already write to their own log file, which
+    /// survives the kill, so they save nothing here.
+    ///
+    /// Capture is bounded in lines per container and in time, so a chatty or
+    /// wedged container cannot stall the failure path. The file is owner-only
+    /// like `run=` capture, because container output can contain secrets.
+    async fn save_failed_start_output(&self, name: &str, backend: &Backend) -> Result<bool> {
+        let tail = FAILED_START_LOG_LINES.to_string();
+        let args: Vec<&str> = match backend {
+            Backend::Process { .. } => return Ok(false),
+            Backend::Container { id } => vec!["logs", "--tail", &tail, id],
+            // Compose finds the project's containers, exited one-shots included,
+            // by its project label, so this needs neither the compose file nor
+            // the env.X values its interpolation may require.
+            Backend::Compose { project } => {
+                vec![
+                    "compose",
+                    "-p",
+                    project,
+                    "logs",
+                    "--no-color",
+                    "--tail",
+                    &tail,
+                ]
+            }
+        };
+
+        let path = self.workspace.failed_start_log_path(name)?;
+        let dir = path
+            .parent()
+            .context("failed-start log path has no parent directory")?;
+        create_private_dir(dir)
+            .with_context(|| format!("failed to create logs directory: {}", dir.display()))?;
+        let stdout = create_private_log_file(&path)
+            .with_context(|| format!("failed to open log file: {}", path.display()))?;
+        let stderr = stdout
+            .try_clone()
+            .with_context(|| format!("failed to open log file: {}", path.display()))?;
+
+        // Containers write to both streams and `docker logs` replays each on its
+        // own, so both go to the file. Run from the logs directory, which holds
+        // no compose file for compose to pick up and try to parse.
+        let child = TokioCommand::new("docker")
+            .args(&args)
+            .current_dir(dir)
+            .stdin(Stdio::null())
+            .stdout(stdout)
+            .stderr(stderr)
+            .kill_on_drop(true)
+            .status();
+        let status = match timeout(FAILED_START_LOG_TIMEOUT, child).await {
+            Ok(status) => status.context("failed to run docker"),
+            Err(_) => Err(anyhow::anyhow!(
+                "`docker {}` did not finish within {}s",
+                args[0],
+                FAILED_START_LOG_TIMEOUT.as_secs()
+            )),
+        };
+        match status {
+            Ok(status) if status.success() => Ok(true),
+            Ok(_) => {
+                // On failure the file holds docker's own error, not the service's
+                // output. Report that error and leave no misleading file behind.
+                let message = std::fs::read_to_string(&path).unwrap_or_default();
+                let _ = std::fs::remove_file(&path);
+                bail!("`docker {}` failed: {}", args[0], message.trim())
+            }
+            Err(error) => {
+                let _ = std::fs::remove_file(&path);
+                Err(error)
+            }
+        }
+    }
+
+    /// The saved output of this service's last failed start, if it has not
+    /// started successfully since. Only Docker- and compose-backed services
+    /// save one; a `run=` service's own log file already outlives its process.
+    fn failed_start_output(&self, name: &str, service: &Service) -> Result<Option<PathBuf>> {
+        if matches!(service.source, ServiceSource::Command(_)) {
+            return Ok(None);
+        }
+        let path = self.workspace.failed_start_log_path(name)?;
+        Ok(path.is_file().then_some(path))
+    }
+
+    /// Forget the saved output of an earlier failed start once the service is
+    /// up, so `eph logs` goes back to the live source. Best effort: a leftover
+    /// file is only stale output, and `eph clean` removes it with the state dir.
+    fn clear_failed_start_output(&self, name: &str) {
+        if let Ok(path) = self.workspace.failed_start_log_path(name) {
+            match std::fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => warn!(
+                    "failed to remove saved output of an earlier failed start {}: {}",
+                    path.display(),
+                    error
+                ),
+            }
+        }
     }
 
     /// Start a single service, reusing an already-running instance if present.
@@ -2807,8 +2955,7 @@ impl ServiceManager {
                     .wait_for_running_process(name, service, &backend, &healthcheck, &env)
                     .await
             {
-                self.discard_failed_start(name, &backend).await?;
-                return Err(error);
+                return Err(self.fail_start(name, &backend, error).await);
             }
             return Ok(reused);
         }
@@ -2837,8 +2984,7 @@ impl ServiceManager {
                     let backend = Backend::Container {
                         id: existing.id.clone(),
                     };
-                    self.discard_failed_start(name, &backend).await?;
-                    return Err(error);
+                    return Err(self.fail_start(name, &backend, error).await);
                 }
                 // Re-map declared port names onto the raw host ports, exactly as
                 // the fresh-create path does, so named-port interpolation keeps
@@ -2890,8 +3036,7 @@ impl ServiceManager {
                     let backend = Backend::Container {
                         id: refreshed.id.clone(),
                     };
-                    self.discard_failed_start(name, &backend).await?;
-                    return Err(error);
+                    return Err(self.fail_start(name, &backend, error).await);
                 }
 
                 // Re-map declared port names onto the refreshed host ports. The
@@ -2945,8 +3090,7 @@ impl ServiceManager {
                     .await
                 {
                     let backend = Backend::Container { id };
-                    self.discard_failed_start(name, &backend).await?;
-                    return Err(error);
+                    return Err(self.fail_start(name, &backend, error).await);
                 }
 
                 (r, Backend::Container { id }, prepared.fingerprint.clone())
@@ -2976,8 +3120,7 @@ impl ServiceManager {
                     .await
                 {
                     let backend = Backend::Container { id };
-                    self.discard_failed_start(name, &backend).await?;
-                    return Err(error);
+                    return Err(self.fail_start(name, &backend, error).await);
                 }
 
                 (r, Backend::Container { id }, prepared.fingerprint.clone())
@@ -3623,14 +3766,9 @@ impl ServiceManager {
             Err(error) if !compose_was_invoked => Err(error),
             Err(error) => {
                 let backend = Backend::Compose {
-                    project: project_name.clone(),
+                    project: project_name,
                 };
-                if let Err(cleanup_error) = self.discard_failed_start(name, &backend).await {
-                    return Err(error.context(format!(
-                        "also failed to remove Compose project '{project_name}' after startup failure: {cleanup_error:#}"
-                    )));
-                }
-                Err(error)
+                Err(self.fail_start(name, &backend, error).await)
             }
         }
     }
@@ -4287,7 +4425,10 @@ impl ServiceManager {
     /// - `compose=` services proxy `docker compose ... logs`.
     ///
     /// Logs are shown regardless of whether the service is currently running, so
-    /// a `run=` service that died on startup still leaves an inspectable trace.
+    /// a service that died on startup still leaves an inspectable trace. A
+    /// failed `image=`, `dockerfile=`, or `compose=` start is removed before
+    /// `eph up` returns, taking its container logs with it, so its output is
+    /// saved first and read from that file until the service next starts.
     ///
     /// # Errors
     ///
@@ -4299,8 +4440,23 @@ impl ServiceManager {
             .get(name)
             .with_context(|| format!("unknown service: {}", name))?;
 
+        if let Some(path) = self.failed_start_output(name, service)? {
+            eprintln!(
+                "eph: '{name}' is not running; showing the output saved from its last failed start"
+            );
+            // The saved output is complete; there is nothing to follow.
+            let opts = LogOptions {
+                follow: false,
+                ..opts.clone()
+            };
+            return self.logs_from_file(name, &path, &opts).await;
+        }
+
         match &service.source {
-            ServiceSource::Command(_) => self.logs_from_file(name, opts).await,
+            ServiceSource::Command(_) => {
+                self.logs_from_file(name, &self.workspace.log_file_path(name)?, opts)
+                    .await
+            }
             ServiceSource::Compose(path) => self.logs_from_compose(name, path, opts).await,
             ServiceSource::Image(_) | ServiceSource::Dockerfile(_) => {
                 let container_name = self.workspace.container_name(name);
@@ -4434,6 +4590,9 @@ impl ServiceManager {
 
     /// Resolve a service to the owned [`LogSource`] used by [`stream_logs`].
     fn log_source(&self, name: &str, service: &Service, opts: &LogOptions) -> Result<LogSource> {
+        if let Some(path) = self.failed_start_output(name, service)? {
+            return Ok(LogSource::File(path));
+        }
         let source = match &service.source {
             ServiceSource::Command(_) => LogSource::File(self.workspace.log_file_path(name)?),
             ServiceSource::Image(_) | ServiceSource::Dockerfile(_) => {
@@ -4474,12 +4633,12 @@ impl ServiceManager {
         Ok(source)
     }
 
-    /// Read (and optionally follow) a `run=` service's captured log file.
+    /// Read (and optionally follow) a captured log file: a `run=` service's
+    /// output, or the saved output of a failed Docker- or compose-backed start.
     ///
     /// A missing file is not an error: it just means the service has not been
     /// started yet, so a hint is printed to stderr and the call returns `Ok`.
-    async fn logs_from_file(&self, name: &str, opts: &LogOptions) -> Result<()> {
-        let path = self.workspace.log_file_path(name)?;
+    async fn logs_from_file(&self, name: &str, path: &Path, opts: &LogOptions) -> Result<()> {
         if !path.exists() {
             eprintln!(
                 "eph: no logs for '{}' yet (run= output is captured to {} once started)",
@@ -4497,7 +4656,7 @@ impl ServiceManager {
         // only what is appended afterwards. Both the seek-to-tail and the dump
         // are bounded: tail_start_offset scans backward without loading the file,
         // and the dump streams raw bytes in chunks rather than buffering it all.
-        let mut file = std::fs::File::open(&path)
+        let mut file = std::fs::File::open(path)
             .with_context(|| format!("failed to open log file: {}", path.display()))?;
         let len = file
             .seek(SeekFrom::End(0))
@@ -4537,7 +4696,7 @@ impl ServiceManager {
                 () = sleep(Duration::from_millis(200)) => {}
             }
 
-            let len = match std::fs::metadata(&path) {
+            let len = match std::fs::metadata(path) {
                 Ok(meta) => meta.len(),
                 // The file can briefly vanish if the workspace is cleaned out
                 // from under a follow; treat that as nothing-new and keep polling.
@@ -4551,7 +4710,7 @@ impl ServiceManager {
                 offset = 0;
             }
             if len > offset {
-                let mut file = std::fs::File::open(&path)
+                let mut file = std::fs::File::open(path)
                     .with_context(|| format!("failed to open log file: {}", path.display()))?;
                 file.seek(SeekFrom::Start(offset))
                     .context("failed to seek log file")?;

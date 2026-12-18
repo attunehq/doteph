@@ -560,6 +560,13 @@ eph logs -n 50 postgres       # last 50 lines
 - Logs are shown **even for a stopped service**, so a `run` service that died
   on startup still leaves an inspectable trace (its output is captured to
   `<state-dir>/logs/<service>.log`; `eph info` shows the state directory).
+- A failed `image`, `dockerfile`, or `compose` start is removed before
+  `eph up` returns, which would take its container logs with it. eph saves
+  that output first (up to 2,000 lines per container, owner-only, under
+  `<state-dir>/logs/failed-starts/`), and `eph logs <service>` shows it, with
+  a note on stderr, until the service next starts successfully. For
+  `compose`, that includes every container in the project, so a failed
+  one-shot such as a migration is visible.
 - A `run` service's log file is truncated on each fresh start, so it reflects
   the current run.
 - With no `SERVICE`, every service streams concurrently, interleaved in

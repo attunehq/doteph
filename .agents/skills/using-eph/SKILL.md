@@ -468,8 +468,10 @@ while `image=` / `dockerfile=` / `compose=` services proxy `docker logs` /
 `docker compose logs`. With no service, every service is streamed concurrently
 and interleaved (compose-style), each line prefixed by a color-coded `[name]`
 tag; a single `eph logs <service>` is untagged and pipe-friendly. Logs show even
-for a stopped service, so a `run=` service that died on startup still leaves a
-trace; check `eph logs <service>` when a service is missing from `eph status`.
+for a stopped service, so a service that died on startup still leaves a trace
+(a failed Docker or compose start is removed, but its output is saved for
+`eph logs`); check `eph logs <service>` when a service is missing from
+`eph status`.
 The `-f` (follow) forms block until interrupted, so an agent must run them in the
 background (Claude Code: `run_in_background: true`); the non-follow forms print and
 return, so they run as normal commands.
@@ -488,7 +490,8 @@ return, so they run as normal commands.
   drift removes the old backend and recreates it; Dockerfile sources build on
   every `up` through Docker's cache so context changes are included. Reused
   services rerun declared health checks. Failed starts are removed before eph
-  returns, so retries cannot adopt an unhealthy leftover.
+  returns, so retries cannot adopt an unhealthy leftover; their output is saved
+  first, so `eph logs <service>` still shows why they failed.
   `pre-start` and `post-start` hooks run on **every** `eph up` regardless. Write
   them to be idempotent (migrations that no-op when applied, codegen that
   overwrites in place), or move one-off work to `eph run`. A failing `pre-start`
