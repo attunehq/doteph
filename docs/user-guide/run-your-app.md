@@ -28,6 +28,7 @@ with `port=auto`:
 ```ini
 [postgres]
 image=postgres:16-alpine
+start=auto
 port=5432
 env.POSTGRES_USER=dev
 env.POSTGRES_PASSWORD=dev
@@ -36,6 +37,7 @@ healthcheck=pg_isready -U dev
 
 [web]
 run=npm run dev
+start=auto
 port=auto
 env.PORT=${web.port}
 
@@ -58,6 +60,7 @@ allocate a free host port and hand it to the process through its environment.
 ```ini
 [web]
 run=npm run dev
+start=auto
 port=auto
 # tell your framework which port to bind
 env.PORT=${web.port}
@@ -89,6 +92,7 @@ Multiple auto ports work too (a frontend plus its HMR socket):
 ```ini
 [web]
 run=npm run dev
+start=auto
 port.app=auto
 port.hmr=auto
 env.PORT=${web.port.app}
@@ -101,7 +105,7 @@ env.VITE_HMR_PORT=${web.port.hmr}
 same stack as one foreground process.
 
 ```sh
-eph dev              # foreground the sole run= service
+eph dev              # foreground the sole start=auto run= service
 eph dev web          # foreground a specific run= service by name
 eph dev --skip-hooks # bring up and tear down with no lifecycle hooks
 ```
@@ -141,9 +145,12 @@ up; `eph down` stops them when you are done. A hard kill of eph itself
 (`SIGKILL`) cannot run teardown, so the stack stays up, recoverable with
 `eph down`.
 
-With no `SERVICE` argument, `eph dev` foregrounds the sole `run=` service in
-the file; name one when there are several. A `.eph` with no `run=` service is
-an error.
+With no `SERVICE` argument, `eph dev` foregrounds the sole `start=auto` `run=`
+service in the file; name one when there are several, or to foreground a
+`start=manual` one. A `.eph` with no `run=` service is an error. The session
+brings up the default set (every `start=auto` service) plus whatever the
+foreground app depends on; other
+[`start=manual`](eph-file.md#starting-only-when-named-start) services stay down.
 
 ## Watch mode
 

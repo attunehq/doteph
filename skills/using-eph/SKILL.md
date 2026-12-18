@@ -35,13 +35,14 @@ first to learn the shape of the workspace.
 ## The core loop
 
 ```sh
-eph up                   # start all services: pre-start, pull/build, wait for health, post-start
+eph up                   # start the default set: pre-start, pull/build, wait for health, post-start
 eval "$(eph env)"        # load resolved connection env vars into your shell
 # ... do your work against the running services ...
 eph down                 # stop services, keep containers + data for a fast restart
 ```
 
-- `eph up [SERVICE...]` starts all services, or just the named ones. It is
+- `eph up [SERVICE...]` starts the default set (every `start=auto` service),
+  or just the named ones; a `start=manual` service starts only when named. It is
   idempotent when the effective runtime configuration is unchanged. A running
   service is reused, a stopped container is restarted, and an absent one is
   created. A source, port, environment, volume, health, build, or command change
@@ -95,6 +96,7 @@ after a value is part of the value, so do not add inline comments.
 ```ini
 [postgres]
 image=postgres:16-alpine
+start=auto
 port=5432
 env.POSTGRES_USER=dev
 volume=pgdata:/var/lib/postgresql/data
@@ -105,6 +107,14 @@ post-start=npm run db:migrate
 DATABASE_URL=postgres://dev@localhost:${postgres.port}/app
 ```
 
+- **Every service says `start=auto` or `start=manual`; write it on every
+  service you add or edit.** `auto` is the default set that bare `eph up`,
+  `eph dev`, and `eph logs` use. `manual` services start only when named
+  (`eph up smoke`, `eph up --role smoke`): use it for stacks that need inputs
+  only a script provides (an image under test, a CI credential) or a heavy
+  optional tier. Omitting `start=` means `auto`, but the explicit value tells
+  the next reader what a bare `eph up` touches. Before running a bare
+  `eph up`, check `eph check` for `start=manual` services you may need to name.
 - A service names exactly one source: `image=`, `dockerfile=` (+ `context=`),
   `compose=` (+ `expose.<alias>=`), or `run=` (a host process via the platform
   shell). A section with none, or with two, is a parse error.
@@ -186,10 +196,12 @@ roles_order=dep,app
 
 [postgres]
 image=postgres:16
+start=auto
 role=dep
 
 [web]
 run=npm run dev
+start=auto
 port=auto
 role=app
 ```
@@ -218,6 +230,9 @@ role=app
 - In roles mode, a positional service selects only that service from its own
   role, plus whole dependency roles for `up` or whole dependent roles for
   `down`. Peer services in the selected service's own role are not implied.
+- A `start=auto` service's role may not depend on a role holding a
+  `start=manual` service (parse error), so give a script-only stack its own
+  role (`smoke=` as a root, or `smoke=app`) that nothing automatic depends on.
 
 ## Prewarm dependency services at session start
 
@@ -270,10 +285,12 @@ database migration or codegen step just works:
 ```ini
 [postgres]
 image=postgres:16-alpine
+start=auto
 port=5432
 
 [api]
 run=./bin/server
+start=auto
 # runs before the server boots
 pre-start=go generate ./...
 # DATABASE_URL is already set
@@ -428,8 +445,10 @@ foreground, most notably `eph logs -f`. Commands that return on their own
   hooks finish. Since the preview watches `$PORT`, it does not see the app as
   ready until seeding is done, not the instant the server can answer a health
   check. Do not also give the app a fixed port.
-- With no SERVICE the sole `run=` service is foregrounded; `eph dev <service>`
-  picks one when the `.eph` defines several.
+- With no SERVICE the sole `start=auto` `run=` service is foregrounded;
+  `eph dev <service>` picks one when the `.eph` defines several, or foregrounds
+  a `start=manual` one. The session brings up the default set plus what the
+  foreground app depends on; other `start=manual` services stay down.
 - `--watch <glob>` is repeatable. It restarts the services `eph dev` started
   when a matching workspace-relative path changes. A leading `!` excludes, and
   the last matching pattern wins: `--watch '**/*.go' --watch '!**/*_templ.go'`
@@ -467,7 +486,7 @@ Works for every service type: `run=` services read from a captured log file,
 while `image=` / `dockerfile=` / `compose=` services proxy `docker logs` /
 `docker compose logs`. With no service, every service is streamed concurrently
 and interleaved (compose-style), each line prefixed by a color-coded `[name]`
-tag; a single `eph logs <service>` is untagged and pipe-friendly. Logs show even
+tag (a `start=manual` service is included only once it has run); a single `eph logs <service>` is untagged and pipe-friendly. Logs show even
 for a stopped service, so a service that died on startup still leaves a trace
 (a failed Docker or compose start is removed, but its output is saved for
 `eph logs`); check `eph logs <service>` when a service is missing from
@@ -502,7 +521,8 @@ return, so they run as normal commands.
 - **A service with no health check** is given a fixed short wait, so it may need a
   moment to accept connections after `eph up` returns; retry your first connect.
 - **Isolation by path**: two checkouts are different containers, volumes, and
-  ports. There is no `eph init` (author `.eph` by hand).
+  ports. There is no `eph init`: author `.eph` by hand, with `start=` on every
+  service.
 - **Process teardown requires identity.** eph captures a `run=` process's
   identity at launch and verifies it before signaling the recorded PID. A state
   entry without identity requires manual process inspection and cleanup.

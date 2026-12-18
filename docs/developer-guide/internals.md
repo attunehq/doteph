@@ -301,7 +301,10 @@ exits with the child's native status.
 
 Role flags select whole dependency or dependent closures. Positional service
 selection in roles mode selects only that service from its own role, plus whole
-dependency roles for `up` or dependent roles for `down`.
+dependency roles for `up` or dependent roles for `down`. With no selection,
+`up` and `dev` start `EphFile::default_services` (the `start=auto` services);
+`dev` adds the foreground app's own `up` selection, so a `start=manual` app
+still gets its dependency roles.
 
 `watch.rs` normalizes paths relative to the workspace, ignores `.git`, applies
 the configured patterns as ordered include and `!` exclude rules (the last

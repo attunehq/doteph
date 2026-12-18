@@ -100,10 +100,12 @@ symbolically:
 ```ini
 [postgres]
 image=postgres:16-alpine
+start=auto
 port=5432
 
 [redis]
 image=redis:7-alpine
+start=auto
 port=6379
 
 [env]
@@ -305,6 +307,13 @@ depends on dep". You get two things:
 
 Roles are opt-in. A file with no `role=` and no `roles_order` uses implicit
 ordering: services start in declaration order with `run=` services last.
+
+Some services should not start with the rest at all: an image smoke test that
+needs an image only its script provides, or a heavy optional tier. Mark those
+`start=manual` and the others `start=auto`. A bare `eph up` or `eph dev` starts
+only the `start=auto` services; `eph up smoke` or `eph up --role smoke` starts
+a manual one when you ask for it. Details are in
+[The `.eph` File](eph-file.md#starting-only-when-named-start).
 The full rules are in [The `.eph` File](eph-file.md#roles-and-ordering), and
 the prewarming workflow is in
 [Recipes](recipes.md#prewarm-dependency-services-on-claude-code-session-start).

@@ -2118,7 +2118,7 @@ impl ServiceManager {
     /// Start every service defined in the [`EphFile`] and persist state.
     ///
     /// Convenience wrapper over [`start_services`](Self::start_services) with no
-    /// filter.
+    /// filter: starts the default set, every `start=auto` service.
     ///
     /// # Errors
     ///
@@ -2287,8 +2287,8 @@ impl ServiceManager {
         hooks: Hooks,
         reserve_ahead: &[String],
     ) -> Result<HashMap<String, RunningService>> {
-        // Resolve the target set: every service, or just the requested ones (in
-        // the order requested). post-start hooks run in a second phase once all
+        // Resolve the target set: the default set (every `start=auto` service),
+        // or just the requested ones. post-start hooks run in a second phase once all
         // of these are healthy, so the phase-1 start order does not affect
         // whether a hook's cross-service references resolve.
         // Backing services (image/dockerfile/compose) start before run= apps so
@@ -2298,7 +2298,7 @@ impl ServiceManager {
         // request keeps the requested order but applies the same command-last
         // rule with a stable sort.
         let targets: Vec<&String> = if filter.is_empty() {
-            start_order(eph)
+            eph.default_services()
         } else {
             for name in filter {
                 if !eph.services.contains_key(name) {
@@ -2410,6 +2410,9 @@ impl ServiceManager {
     /// Start the backing services and foreground app for `eph dev` as one
     /// lifecycle transaction.
     ///
+    /// `services` is the whole session's set, foreground included: the default
+    /// set plus whatever the foreground needs. Everything else stays down.
+    ///
     /// Keeping the foreground port reservation, pre-start hook, and durable
     /// process identity under one lock prevents a concurrent prune from making
     /// the process bind a different port than its hook observed.
@@ -2422,6 +2425,7 @@ impl ServiceManager {
         &mut self,
         eph: &EphFile,
         foreground: &str,
+        services: &[String],
         skip_hooks: bool,
         brought_up: &mut Vec<String>,
     ) -> Result<(RunningService, tokio::process::Child)> {
@@ -2453,15 +2457,14 @@ impl ServiceManager {
         // this transaction intended to start.
         brought_up.clear();
         brought_up.extend(
-            eph.services
-                .keys()
+            services
+                .iter()
                 .filter(|name| !already_running.contains_key(name.as_str()))
                 .cloned(),
         );
 
-        let backing: Vec<String> = eph
-            .services
-            .keys()
+        let backing: Vec<String> = services
+            .iter()
             .filter(|name| name.as_str() != foreground)
             .cloned()
             .collect();
@@ -2486,7 +2489,7 @@ impl ServiceManager {
 
         let foreground = self.start_foreground_locked(eph, foreground).await?;
         if !skip_hooks {
-            self.run_all_post_start(eph).await?;
+            self.run_all_post_start(eph, services).await?;
         }
         Ok(foreground)
     }
@@ -2517,8 +2520,8 @@ impl ServiceManager {
         Ok(())
     }
 
-    /// Run every declared service's `post-start` hooks once, after all services
-    /// are healthy.
+    /// Run the `post-start` hooks of every service in `services` once, after
+    /// all of them are healthy.
     ///
     /// `eph dev` calls this once the backing services and the foreground app are
     /// all up, preserving the `eph up` guarantee that a hook may reference any
@@ -2530,13 +2533,16 @@ impl ServiceManager {
     /// # Errors
     ///
     /// Returns an error if any `post-start` hook fails.
-    pub async fn run_all_post_start(&self, eph: &EphFile) -> Result<()> {
+    pub async fn run_all_post_start(&self, eph: &EphFile, services: &[String]) -> Result<()> {
         let running = self.status().await?;
         // Run in start order (topological in roles mode), matching `eph up`, so a
         // dependency role's post-start hook runs before a dependent's even when
         // the services are declared out of role order. `run_all_pre_start` already
         // does this; keep the two consistent.
-        for name in start_order(eph) {
+        for name in start_order(eph)
+            .into_iter()
+            .filter(|name| services.contains(name))
+        {
             self.run_service_post_start(eph, &running, &eph.services[name])
                 .await?;
         }
@@ -2894,6 +2900,25 @@ impl ServiceManager {
         }
         let path = self.workspace.failed_start_log_path(name)?;
         Ok(path.is_file().then_some(path))
+    }
+
+    /// Whether eph has anything to show for this service's logs: a state
+    /// record, saved output from a failed start, or a `run=` log file. Bare
+    /// `eph logs` uses it to include a `start=manual` service only once it has
+    /// been started, since asking a never-started one for logs fails (a compose
+    /// file may not even interpolate without the caller's inputs).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the service's log paths cannot be resolved.
+    pub fn has_logs(&self, name: &str, service: &Service) -> Result<bool> {
+        if self.state.services.contains_key(name)
+            || self.failed_start_output(name, service)?.is_some()
+        {
+            return Ok(true);
+        }
+        Ok(matches!(service.source, ServiceSource::Command(_))
+            && self.workspace.log_file_path(name)?.is_file())
     }
 
     /// Forget the saved output of an earlier failed start once the service is

@@ -91,6 +91,7 @@ Describe your services in a `.eph` file:
 ```ini
 [postgres]
 image=postgres:16-alpine
+start=auto
 port=5432
 env.POSTGRES_USER=dev
 env.POSTGRES_PASSWORD=dev

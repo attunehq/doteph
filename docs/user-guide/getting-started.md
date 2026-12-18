@@ -80,6 +80,7 @@ In the root of a project, create a file named `.eph`:
 ```ini
 [postgres]
 image=postgres:16-alpine
+start=auto
 port=5432
 env.POSTGRES_USER=dev
 env.POSTGRES_PASSWORD=dev
