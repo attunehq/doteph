@@ -2225,6 +2225,118 @@ async fn failed_container_healthcheck_removes_the_container_before_retry() {
     }
 }
 
+// A failed container start is removed before `up` returns, which used to take
+// its logs with it. Its output must be saved first and served by `eph logs`,
+// for one service and for all of them, until the service next starts.
+#[tokio::test]
+async fn failed_container_start_keeps_its_output_for_logs() {
+    let ws = TestWorkspace::new(
+        "[box]\nimage=alpine:3.21\ncommand=sh -c \"echo box-start-marker; sleep 300\"\nhealthcheck=false\nready-timeout=1\n",
+    );
+
+    let up = ws.eph(&["up"]).await;
+    assert!(!up.status.success(), "an unhealthy start should fail");
+    let stderr = String::from_utf8_lossy(&up.stderr);
+    assert!(
+        stderr.contains("see `eph logs box`"),
+        "the failure should point at eph logs:\n{stderr}"
+    );
+
+    let single = ws.eph(&["logs", "box"]).await;
+    let stdout = String::from_utf8_lossy(&single.stdout);
+    assert!(
+        single.status.success() && stdout.contains("box-start-marker"),
+        "eph logs box should show the saved output:\nstdout: {stdout}\nstderr: {}",
+        String::from_utf8_lossy(&single.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&single.stderr).contains("last failed start"),
+        "eph logs should say the output is from a failed start"
+    );
+
+    let all = ws.eph_ok(&["logs"]).await;
+    assert!(
+        all.contains("[box] box-start-marker"),
+        "bare eph logs should show the saved output tagged:\n{all}"
+    );
+
+    // A successful start forgets the saved output and reads the live container.
+    ws.write_file(
+        ".eph",
+        "[box]\nimage=alpine:3.21\ncommand=sh -c \"echo box-live-marker; sleep 300\"\n",
+    );
+    ws.eph_ok(&["up"]).await;
+    let live = ws.eph(&["logs", "box"]).await;
+    assert!(
+        !String::from_utf8_lossy(&live.stderr).contains("last failed start"),
+        "a successful start should drop the saved output"
+    );
+    let live = common::retry_until(Duration::from_secs(10), || async {
+        let out = ws.eph_ok(&["logs", "box"]).await;
+        if out.contains("box-live-marker") {
+            Ok(out)
+        } else {
+            Err(out)
+        }
+    })
+    .await
+    .expect("eph logs box should read the live container");
+    assert!(!live.contains("box-start-marker"), "{live}");
+
+    ws.clean().await;
+}
+
+// The issue #184 case: a compose stack whose one-shot migration fails makes
+// `docker compose up` exit nonzero, and eph tears the project down. The
+// migration's own error must still reach the user through `eph logs`.
+#[tokio::test]
+async fn failed_compose_start_keeps_its_output_for_logs() {
+    let ws = TestWorkspace::new("[stack]\ncompose=compose.yaml\nexpose.web=web:80\n");
+    ws.write_file(
+        "compose.yaml",
+        r#"services:
+  migrate:
+    image: alpine:3.21
+    command: ["sh", "-c", "echo 'migration 0002 failed: column already exists' >&2; exit 1"]
+  web:
+    image: alpine:3.21
+    command: ["sleep", "300"]
+    ports: ["80"]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+"#,
+    );
+
+    let up = ws.eph(&["up"]).await;
+    assert!(!up.status.success(), "a failed migration should fail up");
+    let stderr = String::from_utf8_lossy(&up.stderr);
+    assert!(
+        stderr.contains("see `eph logs stack`") && stderr.contains("migrate"),
+        "the failure should keep compose's error and point at eph logs:\n{stderr}"
+    );
+
+    let logs = ws.eph_ok(&["logs", "stack"]).await;
+    assert!(
+        logs.contains("migration 0002 failed: column already exists"),
+        "eph logs stack should show the migration's output:\n{logs}"
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let (_, state_dir) = container_prefix_and_state_dir(&ws).await;
+        let saved = state_dir
+            .join("logs")
+            .join("failed-starts")
+            .join("stack.log");
+        let mode = std::fs::metadata(&saved).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "saved output can hold secrets");
+    }
+
+    ws.clean().await;
+}
+
 #[tokio::test]
 async fn dockerfile_context_change_rebuilds_and_recreates_the_container() {
     let ws = TestWorkspace::new("[box]\ndockerfile=Dockerfile\ncontext=.\ncommand=sleep 300\n");

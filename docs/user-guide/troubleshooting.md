@@ -79,11 +79,13 @@ Causes, in rough order of likelihood:
    omit them.
 3. **The service genuinely needs longer.** Raise `ready-timeout=` (seconds).
 4. **The service crashed on startup.** Inspect its logs with
-   `eph logs <service>`, which works for every service type and shows a `run=`
-   service's output even after it exited. For Docker-backed services you can
-   also go straight to the daemon: `docker logs eph-<short_id>-<service>`
-   (compose the name from `eph info` plus the service name, or find it with
-   `docker ps -a`).
+   `eph logs <service>`, which works for every service type. A `run=`
+   service's output stays readable after it exits. A failed `image=`,
+   `dockerfile=`, or `compose=` start is removed before `eph up` returns, so
+   eph saves what its containers printed first (for `compose=`, every
+   container in the project, including a failed one-shot like a migration),
+   and `eph logs <service>` shows that saved output until the service next
+   starts. `docker logs` cannot help here: the container is already gone.
 
 Run `eph -v up` to watch each health-check attempt and its exit code.
 

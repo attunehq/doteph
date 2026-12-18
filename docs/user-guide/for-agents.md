@@ -243,7 +243,8 @@ interpolation.
   image, port, resolved environment, volume, health, build, and command drift
   removes the old backend and recreates it. Dockerfile sources build through
   Docker's cache on every `up`. Reused services rerun declared health checks;
-  failed starts are removed. Hooks still run on every `up`.
+  failed starts are removed, with their output saved for `eph logs <service>`.
+  Hooks still run on every `up`.
 - **Ports are random and change per create.** Never hardcode; always go
   through `eph env`.
 - **Image health checks have no shell**: one whitespace-split command, no

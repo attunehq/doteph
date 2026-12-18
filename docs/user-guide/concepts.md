@@ -217,6 +217,7 @@ process environment, and Compose includes its exact delegated configuration.
 Dockerfile services build through Docker's cache on every `up`, then use the
 resulting image ID to detect effective context changes. A failed start is
 removed before `up` returns, so the next attempt cannot adopt a broken leftover.
+Its output is saved first, so `eph logs <service>` can still show why it failed.
 
 ### Hooks bracket the lifecycle
 
