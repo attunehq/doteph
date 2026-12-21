@@ -10,9 +10,10 @@ changes, so the next run picks it up.
 
 ## The Daily Run
 
-The run is a T3 scheduled task named "eph maintenance" in the doteph project
-on JessBox. Each run starts a fresh session in the same thread and works
-through these steps in order, skipping any with nothing to do:
+The run is part of "Daily project maintenance", one T3 scheduled task on
+JessBox that looks after several of Jess's projects, each by its own policy.
+Each run starts a fresh session in the same thread. For eph, it works through
+these steps in order, skipping any with nothing to do:
 
 1. **Catch up on open work.** List open PRs with the `maintenance` label, and
    open Dependabot PRs. Update stale branches, fix failing checks, answer
@@ -224,5 +225,6 @@ End each run with a short summary in the thread: what merged, what was
 released, what is open and why, and what needs Jess. A routine patch release
 is not a decision and sends no message. When something needs her, send one Slack message to
 her Tuna DM (`tuna messages send D0AE5N604RE`) that names each decision, links
-the PR or issue, and gives your recommendation. A quiet day with nothing to
+the PR or issue, and gives your recommendation. A run sends at most
+one message, covering every project it maintains. A quiet day with nothing to
 decide sends no message.
