@@ -192,12 +192,19 @@ the draft notes instead of tagging.
    `git push origin v0.6.3`. The Release workflow builds every target and
    publishes the GitHub Release with auto-generated notes, which are the
    changelog, so merged PR titles must read well on their own.
+   Only repository admins may create `v*` tags, so an outside app cannot
+   publish a release. The run pushes as an admin, and GitHub answers with
+   `Bypassed rule violations`; that is expected.
 3. Watch the Release run to completion (`gh run watch`).
 4. Verify what users get: run the Installers workflow
    (`gh workflow run installers.yml`) and check it passes, then in a temp
    directory install the previous release with `scripts/install.sh -v <prev>
    -b <dir>`, run `<dir>/eph update`, and confirm `<dir>/eph --version` prints
    the new tag.
+   An installer job that fails with a 403 from `api.github.com` most likely
+   hit GitHub's limit on anonymous requests, which CI runners share: rerun it
+   with `gh run rerun <id> --failed`. Any other failure, or a 403 that
+   persists, needs investigating.
 
 **When a release is bad.** If the Release run fails before publishing, fix the
 cause in a PR and tag the next patch version; never move or reuse a tag. If a
