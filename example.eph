@@ -70,6 +70,8 @@ start=auto
 role=app
 port=auto
 env.PORT=${web.port}
+# Tells eph when the dev server is listening, so a busy port is noticed.
+healthcheck=curl -fsS -o /dev/null http://localhost:${web.port}/
 # pre-start runs before the dev server boots: regenerate the typed API client
 # the app imports at startup. post-stop runs after the server stops: clean up a
 # scratch upload dir eph never created and cannot remove on its own.

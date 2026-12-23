@@ -132,7 +132,9 @@ DATABASE_URL=postgres://dev@localhost:${postgres.port}/app
   `env.X` (e.g. `env.PORT=${web.port}`). eph keeps the port stable across
   restarts when it remains available. An app that exits during startup is
   retried on a fresh port, for up to four attempts. Read the assigned value via
-  `eph env` or `${svc.port}`.
+  `eph env` or `${svc.port}`. Give it a `healthcheck=` that connects to that
+  port: without one eph counts the app as started after half a second and misses
+  a later port conflict. `eph check` warns about this.
 - `env.X=` configures the **service runtime**; it is a different namespace from
   the top-level `DATABASE_URL=` above, which is a **shell** variable emitted by
   `eph env`. For `run=` it is injected into the host process; for Compose it is

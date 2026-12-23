@@ -599,7 +599,9 @@ Parse and validate the `.eph` file, with any
 [platform overrides](eph-file.md#platform-overrides) and
 [`.eph.local`](eph-file.md#local-overrides-ephlocal) override merged over it,
 without touching Docker. Reports the environment variables and services in the
-merged result, or a parse error naming the file and line at fault.
+merged result, or a parse error naming the file and line at fault. Warns about a
+`port=auto` service [without a healthcheck](run-your-app.md#portauto); a warning
+does not change the exit code.
 
 ```sh
 eph check

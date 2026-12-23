@@ -180,6 +180,7 @@ start=auto
 role=app
 port=auto
 env.PORT=${web.port}
+healthcheck=curl -fsS -o /dev/null http://localhost:${web.port}/
 
 [env]
 DATABASE_URL=postgres://dev:dev@localhost:${postgres.port}/myapp
@@ -286,6 +287,7 @@ start=auto
 role=app
 port=auto
 env.PORT=${web.port}
+healthcheck=curl -fsS -o /dev/null http://localhost:${web.port}/
 
 [smoke]
 compose=smoke/compose.yaml
