@@ -163,7 +163,9 @@ ports of every `run=` service the invocation will start are reserved
 candidate and exposed to resolution as provisional running entries, so a
 `${svc.port}` reference to a managed app resolves in hook and container
 environments evaluated before the app spawns. `eph dev` passes its foreground
-app as a reserve-ahead name for the same reason. Each `pre-start` then runs
+app as a reserve-ahead name for the same reason. A reuse candidate is kept only
+if it can be bound, except when the service's own process is still running and
+therefore holds it (`PreviousPorts::Live`). Each `pre-start` then runs
 immediately before its service. After every selected service is healthy,
 `post-start` runs in the same order.
 

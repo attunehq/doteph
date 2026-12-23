@@ -541,7 +541,8 @@ struct PreparedService {
     /// here lets creation use the exact image whose ID was fingerprinted.
     built_image: Option<String>,
     /// A command's first launch uses the same ports whose resolved environment
-    /// was fingerprinted. Retries deliberately replace them after a conflict.
+    /// was fingerprinted, if they are free by then. Retries deliberately
+    /// replace them after a conflict.
     command_ports: Option<HashMap<String, u16>>,
 }
 
@@ -910,12 +911,39 @@ const PORT_CONFLICT_MARKERS: &[&str] = &[
     "eaddrinuse",
 ];
 
+/// The ports a service had before, which its auto ports try to keep so its URL
+/// stays stable.
+///
+/// The variants differ in how to tell whether a port can be kept. Binding it
+/// is the test for a port nobody should hold, but the wrong test for one that
+/// the service's own running process is listening on.
+#[derive(Clone, Copy)]
+enum PreviousPorts<'a> {
+    /// Take fresh ports: the service never had any, or just lost them.
+    None,
+    /// The service is not running. A port is kept if it can still be bound.
+    Released(&'a HashMap<String, u16>),
+    /// The service's process is running and owns these ports, so they are kept
+    /// without a bind test.
+    Live(&'a HashMap<String, u16>),
+}
+
+impl PreviousPorts<'_> {
+    fn get(self, name: &str) -> Option<u16> {
+        match self {
+            PreviousPorts::None => None,
+            PreviousPorts::Released(ports) | PreviousPorts::Live(ports) => ports.get(name).copied(),
+        }
+    }
+}
+
 /// Reserve a free TCP port on loopback for each declared mapping, returning the
 /// name -> host-port map to hand the spawned process.
 ///
-/// Fixed ports (`port=3000`) are used verbatim. Auto ports (`port=auto`) reuse
-/// the previously-assigned port from `prev` when it is still free -- so a
-/// restart keeps the same URL -- and otherwise take a fresh OS-assigned port.
+/// Fixed ports (`port=3000`) are used verbatim. Auto ports (`port=auto`) keep
+/// the previously-assigned port from `prev` when they can (see
+/// [`PreviousPorts`]) -- so a restart keeps the same URL -- and otherwise take a
+/// fresh OS-assigned port.
 /// Every reserved port is held (the listeners stay bound) until the whole map is
 /// built, so two mappings never collide on the same number; the listeners are
 /// then dropped together just before the caller spawns the process. That leaves
@@ -924,7 +952,7 @@ const PORT_CONFLICT_MARKERS: &[&str] = &[
 /// conflict.
 fn allocate_ports(
     declared: &[PortMapping],
-    prev: Option<&HashMap<String, u16>>,
+    prev: PreviousPorts<'_>,
     taken: &HashSet<u16>,
 ) -> Result<HashMap<String, u16>> {
     // Hold every reservation open until the map is fully built so the ports are
@@ -948,7 +976,7 @@ fn allocate_ports(
 /// fresh OS-assigned fallback reject members of `taken`.
 fn allocate_ports_holding(
     declared: &[PortMapping],
-    prev: Option<&HashMap<String, u16>>,
+    prev: PreviousPorts<'_>,
     held: &mut Vec<std::net::TcpListener>,
     taken: &HashSet<u16>,
 ) -> Result<HashMap<String, u16>> {
@@ -965,28 +993,31 @@ fn allocate_ports_holding(
             bail!("compose port mappings cannot be allocated for a run= service");
         }
 
-        // Prefer the port this mapping had last time, if it is still bindable and
-        // not already taken by an earlier mapping in this same service (or by an
-        // earlier service in this same reservation pass), so URLs stay stable
-        // across `eph down` / `eph up`.
+        // Prefer the port this mapping had last time, unless an earlier mapping
+        // in this same service (or an earlier service in this same reservation
+        // pass) took it, so URLs stay stable across `eph down` / `eph up`.
         let reused = prev
-            .and_then(|p| p.get(&name))
-            .copied()
+            .get(&name)
             .filter(|p| !assigned.values().any(|a| a == p) && !taken.contains(p))
-            .and_then(|p| {
-                std::net::TcpListener::bind(("127.0.0.1", p))
-                    .ok()
-                    .map(|l| (p, l))
+            .filter(|&p| match prev {
+                PreviousPorts::Live(_) => true,
+                PreviousPorts::None | PreviousPorts::Released(_) => {
+                    match std::net::TcpListener::bind(("127.0.0.1", p)) {
+                        Ok(listener) => {
+                            held.push(listener);
+                            true
+                        }
+                        Err(_) => false,
+                    }
+                }
             });
 
         let port = match reused {
-            Some((p, listener)) => {
-                held.push(listener);
-                p
-            }
+            Some(p) => p,
             None => {
-                // The OS may hand back a member of `taken` (nothing is bound
-                // on it); reject and re-bind, holding each reject so the OS
+                // The OS may hand back a member of `taken`, or a fixed or live
+                // port of this same service (nothing need be bound on any of
+                // them); reject and re-bind, holding each reject so the OS
                 // cannot offer the same port again within this loop.
                 let mut rejected: Vec<std::net::TcpListener> = Vec::new();
                 loop {
@@ -996,7 +1027,7 @@ fn allocate_ports_holding(
                         .local_addr()
                         .context("failed to read the allocated host port")?
                         .port();
-                    if taken.contains(&p) {
+                    if taken.contains(&p) || assigned.values().any(|&a| a == p) {
                         rejected.push(listener);
                         // `taken` is a handful of ports; hitting it repeatedly
                         // means something is deeply wrong with the ephemeral
@@ -2190,7 +2221,10 @@ impl ServiceManager {
             }
             let ports = allocate_ports_holding(
                 &service.ports,
-                self.state.auto_ports.get(name),
+                self.state
+                    .auto_ports
+                    .get(name)
+                    .map_or(PreviousPorts::None, PreviousPorts::Released),
                 &mut held,
                 &taken,
             )?;
@@ -2609,8 +2643,14 @@ impl ServiceManager {
                     .services
                     .get(&service.name)
                     .filter(|entry| entry.backend.process_is_alive())
-                    .map(|entry| &entry.ports)
-                    .or_else(|| self.state.auto_ports.get(&service.name));
+                    .map(|entry| PreviousPorts::Live(&entry.ports))
+                    .or_else(|| {
+                        self.state
+                            .auto_ports
+                            .get(&service.name)
+                            .map(PreviousPorts::Released)
+                    })
+                    .unwrap_or(PreviousPorts::None);
                 let ports = allocate_ports(
                     &service.ports,
                     previous_ports,
@@ -3294,18 +3334,22 @@ impl ServiceManager {
         let max_attempts: u32 = if has_auto { 4 } else { 1 };
 
         for attempt in 1..=max_attempts {
-            // Reuse the previous ports only on the first attempt; a retry exists
+            // Try the prepared ports only on the first attempt; a retry exists
             // precisely because a port collided, so it allocates fresh ones
-            // (never onto a port another service holds or was promised).
-            let ports = if attempt == 1 {
-                first_ports.clone()
+            // (never onto a port another service holds or was promised). The
+            // first attempt checks them again because the process that held
+            // them may only just have been stopped, or been replaced by
+            // someone else's.
+            let previous_ports = if attempt == 1 {
+                PreviousPorts::Released(first_ports)
             } else {
-                allocate_ports(
-                    &service.ports,
-                    None,
-                    &ports_assigned_to_others(others, name),
-                )?
+                PreviousPorts::None
             };
+            let ports = allocate_ports(
+                &service.ports,
+                previous_ports,
+                &ports_assigned_to_others(others, name),
+            )?;
 
             // Build the environment with this service's assigned ports visible, so
             // it can read its own ${<name>.port} alongside other services'.
@@ -4280,15 +4324,16 @@ impl ServiceManager {
         let max_attempts = if has_auto { 4 } else { 1 };
 
         for attempt in 1..=max_attempts {
-            let ports = if attempt == 1 {
-                first_ports.clone()
+            let previous_ports = if attempt == 1 {
+                PreviousPorts::Released(&first_ports)
             } else {
-                allocate_ports(
-                    &service.ports,
-                    None,
-                    &ports_assigned_to_others(&others, name),
-                )?
+                PreviousPorts::None
             };
+            let ports = allocate_ports(
+                &service.ports,
+                previous_ports,
+                &ports_assigned_to_others(&others, name),
+            )?;
             let mut running = others.clone();
             running.insert(
                 name.to_string(),
@@ -5138,7 +5183,7 @@ mod tests {
     #[test]
     fn allocate_ports_uses_fixed_ports_verbatim() {
         let declared = vec![port(None, 3000), port(Some("api"), 4000)];
-        let assigned = allocate_ports(&declared, None, &HashSet::new()).unwrap();
+        let assigned = allocate_ports(&declared, PreviousPorts::None, &HashSet::new()).unwrap();
         assert_eq!(assigned.get("default"), Some(&3000));
         assert_eq!(assigned.get("api"), Some(&4000));
     }
@@ -5151,7 +5196,7 @@ mod tests {
             auto_port(Some("hmr")),
             auto_port(Some("api")),
         ];
-        let assigned = allocate_ports(&declared, None, &HashSet::new()).unwrap();
+        let assigned = allocate_ports(&declared, PreviousPorts::None, &HashSet::new()).unwrap();
         assert_eq!(assigned.len(), 3);
 
         // Every assigned port is non-zero and they are all distinct.
@@ -5174,7 +5219,12 @@ mod tests {
             .port();
         let prev = HashMap::from([("default".to_string(), free)]);
 
-        let assigned = allocate_ports(&[auto_port(None)], Some(&prev), &HashSet::new()).unwrap();
+        let assigned = allocate_ports(
+            &[auto_port(None)],
+            PreviousPorts::Released(&prev),
+            &HashSet::new(),
+        )
+        .unwrap();
         assert_eq!(assigned.get("default"), Some(&free));
     }
 
@@ -5187,9 +5237,41 @@ mod tests {
         let busy = listener.local_addr().unwrap().port();
         let prev = HashMap::from([("default".to_string(), busy)]);
 
-        let assigned = allocate_ports(&[auto_port(None)], Some(&prev), &HashSet::new()).unwrap();
+        let assigned = allocate_ports(
+            &[auto_port(None)],
+            PreviousPorts::Released(&prev),
+            &HashSet::new(),
+        )
+        .unwrap();
         assert_ne!(assigned.get("default"), Some(&busy));
         assert!(assigned.get("default").is_some_and(|&p| p != 0));
+    }
+
+    #[test]
+    fn allocate_ports_keeps_a_live_port_its_own_process_is_listening_on() {
+        let _guard = PORT_ALLOCATION_TEST_LOCK.lock().unwrap();
+        // The service's running process holds its port, so the port cannot be
+        // bound. That is no reason to move the service.
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let live = listener.local_addr().unwrap().port();
+        let prev = HashMap::from([("default".to_string(), live)]);
+
+        let kept = allocate_ports(
+            &[auto_port(None)],
+            PreviousPorts::Live(&prev),
+            &HashSet::new(),
+        )
+        .unwrap();
+        assert_eq!(kept.get("default"), Some(&live));
+
+        // Unless another service was promised the same port.
+        let moved = allocate_ports(
+            &[auto_port(None)],
+            PreviousPorts::Live(&prev),
+            &HashSet::from([live]),
+        )
+        .unwrap();
+        assert_ne!(moved.get("default"), Some(&live));
     }
 
     #[test]
@@ -5207,8 +5289,13 @@ mod tests {
         let taken = HashSet::from([free]);
 
         let mut held = Vec::new();
-        let assigned =
-            allocate_ports_holding(&[auto_port(None)], Some(&prev), &mut held, &taken).unwrap();
+        let assigned = allocate_ports_holding(
+            &[auto_port(None)],
+            PreviousPorts::Released(&prev),
+            &mut held,
+            &taken,
+        )
+        .unwrap();
         assert_ne!(assigned.get("default"), Some(&free));
         assert!(assigned.get("default").is_some_and(|&p| p != 0));
     }
@@ -5220,14 +5307,24 @@ mod tests {
         // listener is still held while the second allocates, so offering the
         // first's port as the second's previous assignment cannot reuse it.
         let mut held = Vec::new();
-        let first =
-            allocate_ports_holding(&[auto_port(None)], None, &mut held, &HashSet::new()).unwrap();
+        let first = allocate_ports_holding(
+            &[auto_port(None)],
+            PreviousPorts::None,
+            &mut held,
+            &HashSet::new(),
+        )
+        .unwrap();
         let first_port = first["default"];
 
         let prev = HashMap::from([("default".to_string(), first_port)]);
         let taken = HashSet::from([first_port]);
-        let second =
-            allocate_ports_holding(&[auto_port(None)], Some(&prev), &mut held, &taken).unwrap();
+        let second = allocate_ports_holding(
+            &[auto_port(None)],
+            PreviousPorts::Released(&prev),
+            &mut held,
+            &taken,
+        )
+        .unwrap();
         assert_ne!(second["default"], first_port);
     }
 
