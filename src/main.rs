@@ -14,7 +14,7 @@
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use eph::parser::{EphFile, Service, ServiceSource, StartPolicy};
+use eph::parser::{EphFile, PortMapping, Service, ServiceSource, StartPolicy};
 use eph::{Hooks, LogOptions, RunningService, ServiceManager, Workspace, skills};
 use std::collections::HashMap;
 use std::io::{self, IsTerminal, Write};
@@ -1550,6 +1550,16 @@ async fn cmd_check() -> Result<()> {
             "Started only when named (start=manual): {}",
             manual.join(", ")
         );
+    }
+
+    for (name, svc) in &eph.services {
+        if svc.healthcheck.is_none() && svc.ports.iter().any(PortMapping::is_auto) {
+            tracing::warn!(
+                "service {name} uses port=auto without a healthcheck, so eph counts it as started \
+                 after half a second and misses a port conflict that comes later; add a \
+                 healthcheck= that connects to its port"
+            );
+        }
     }
 
     Ok(())

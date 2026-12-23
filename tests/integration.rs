@@ -538,6 +538,37 @@ role=dep
     );
 }
 
+/// Without a healthcheck, eph cannot see an auto-port app fail once its startup
+/// grace period is over, so `eph check` suggests one for exactly those services.
+#[tokio::test]
+async fn check_warns_about_an_auto_port_without_a_healthcheck() {
+    let ws = TestWorkspace::new(
+        r#"
+[bare]
+run=serve
+port.app=auto
+
+[checked]
+run=serve
+port=auto
+healthcheck=curl -f http://localhost:${checked.port}/
+
+[fixed]
+run=serve
+port=3000
+"#,
+    );
+
+    let out = ws.eph(&["check"]).await;
+    assert!(out.status.success(), "a warning must not fail the check");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let warnings: Vec<&str> = stderr.lines().collect();
+    assert!(
+        matches!(warnings[..], [only] if only.starts_with("warning: service bare uses port=auto")),
+        "expected one warning, about `bare`:\n{stderr}"
+    );
+}
+
 /// `--role` on a file that does not define roles is a clear error, and it fails
 /// during selection (before touching Docker), so it is safe to assert here.
 #[tokio::test]

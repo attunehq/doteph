@@ -702,6 +702,7 @@ start=auto
 role=app
 port=auto
 env.PORT=${web.port}
+healthcheck=curl -fsS -o /dev/null http://localhost:${web.port}/
 
 # Only the smoke script starts this, with APP_IMAGE set:
 #   APP_IMAGE=myapp:test eph up smoke

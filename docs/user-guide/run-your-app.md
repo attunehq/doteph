@@ -40,6 +40,7 @@ run=npm run dev
 start=auto
 port=auto
 env.PORT=${web.port}
+healthcheck=curl -fsS -o /dev/null http://localhost:${web.port}/
 
 [env]
 DATABASE_URL=postgres://dev:dev@localhost:${postgres.port}/myapp
@@ -64,6 +65,8 @@ start=auto
 port=auto
 # tell your framework which port to bind
 env.PORT=${web.port}
+# tell eph when the app is listening
+healthcheck=curl -fsS -o /dev/null http://localhost:${web.port}/
 ```
 
 How it behaves:
@@ -83,6 +86,10 @@ How it behaves:
   Services that had already started with the old port, or with any other port
   that moved during startup, are restarted with the new one, `pre-start` hooks
   included.
+- **Give it a healthcheck.** Without one, eph counts the app as started after
+  half a second. An app that takes longer to load and then finds its port taken
+  is not relaunched, and `eph up` succeeds with it down. `eph check` warns about
+  this.
 - **Use your framework's strict-port mode.** The self-heal works only if your
   dev server *exits* on a busy port. A framework that silently picks the next
   port instead (Vite without `--strictPort`, for example) sidesteps both the
@@ -101,6 +108,7 @@ port.app=auto
 port.hmr=auto
 env.PORT=${web.port.app}
 env.VITE_HMR_PORT=${web.port.hmr}
+healthcheck=curl -fsS -o /dev/null http://localhost:${web.port.app}/
 ```
 
 ## `eph dev`: the foreground loop
