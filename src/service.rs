@@ -2121,6 +2121,27 @@ pub struct ServiceManager {
     state: ServiceState,
 }
 
+/// One invocation's bring-up: what it started, and with which environment.
+struct BringUp {
+    /// The services this invocation started or reused.
+    started: HashMap<String, StartedService>,
+    /// Every live service, plus the reserved ports of `run=` services that are
+    /// still to start. `${...}` references resolve against this.
+    resolved: HashMap<String, RunningService>,
+}
+
+struct StartedService {
+    running: RunningService,
+    /// The environment the service was started with. When `resolved` no longer
+    /// produces the same one, a port the service uses has moved since.
+    env: BTreeMap<String, String>,
+}
+
+/// How many times one bring-up goes back over its services to restart those
+/// started with a port that moved afterwards. One pass settles a single move,
+/// and a second one a container that got a new port by being recreated.
+const MAX_STALE_RESTART_PASSES: u32 = 4;
+
 impl ServiceManager {
     async fn save_teardown_hooks(&mut self, eph: &EphFile) -> Result<()> {
         self.state.teardown_hooks = Some(TeardownHookSnapshot::capture(eph));
@@ -2180,8 +2201,10 @@ impl ServiceManager {
     /// therefore binds the reserved port. The reservation is a decision, not a
     /// held bind: the backing OS listeners are released when this returns, and
     /// if another process steals a port before spawn, the spawn path allocates
-    /// a fresh one (the existing conflict-relaunch behavior), leaving any hook
-    /// that captured the provisional value stale. That window has always
+    /// a fresh one (the existing conflict-relaunch behavior). Services already
+    /// started with the provisional value are then restarted
+    /// ([`restart_stale_services`](Self::restart_stale_services)), but any other
+    /// hook that captured it is left stale. That window has always
     /// existed between allocation and bind; reservation widens it by the
     /// pre-start hooks' runtime.
     ///
@@ -2260,6 +2283,8 @@ impl ServiceManager {
     ///    Docker has not assigned yet (an `image=`/`dockerfile=`/`compose=`
     ///    service later in the start order) is unavailable to it. It is the
     ///    place for prep the service depends on (codegen, a generated config).
+    ///    A service that was given a port which moved while later ones started
+    ///    is then restarted the same way, hooks included.
     /// 2. Every target service's `post-start` hooks run with the fully-resolved
     ///    environment.
     ///
@@ -2309,8 +2334,14 @@ impl ServiceManager {
         self.state = ServiceState::load(&self.workspace).await?;
         self.save_teardown_hooks(eph).await?;
 
-        self.start_services_locked(eph, filter, hooks, reserve_ahead)
-            .await
+        let up = self
+            .start_services_locked(eph, filter, hooks, reserve_ahead)
+            .await?;
+        Ok(up
+            .started
+            .into_iter()
+            .map(|(name, service)| (name, service.running))
+            .collect())
     }
 
     /// Start services while the caller holds this workspace's lifecycle lock.
@@ -2320,7 +2351,7 @@ impl ServiceManager {
         filter: &[String],
         hooks: Hooks,
         reserve_ahead: &[String],
-    ) -> Result<HashMap<String, RunningService>> {
+    ) -> Result<BringUp> {
         // Resolve the target set: the default set (every `start=auto` service),
         // or just the requested ones. post-start hooks run in a second phase once all
         // of these are healthy, so the phase-1 start order does not affect
@@ -2358,12 +2389,14 @@ impl ServiceManager {
         // reservation it could not resolve until the app spawned, which aborted
         // the whole `up` at the first pre-start hook -- even one that never
         // reads the variable.
-        let mut running = HashMap::new();
-        let mut resolved = self.status().await?;
+        let mut up = BringUp {
+            started: HashMap::new(),
+            resolved: self.status().await?,
+        };
         self.reserve_command_ports(
             eph,
             targets.iter().copied().chain(reserve_ahead),
-            &mut resolved,
+            &mut up.resolved,
         )?;
 
         // Phase 1: run each target's pre-start hook, then create or reuse it,
@@ -2375,42 +2408,119 @@ impl ServiceManager {
         // that consumes it boots. Because start_order brings backing services up
         // before run= apps, a run= app's pre-start already sees those services'
         // ports, and the reservation above lets it see its own port too.
-        // `resolved` tracks the live environment as it grows: it starts from
+        // `up.resolved` tracks the live environment as it grows: it starts from
         // services already up (a filtered `eph up` of one service, say) plus the
         // reserved run= ports, and each freshly started service is merged in
         // (replacing its reserved entry) so later pre-start hooks see earlier
         // ones' actual ports.
         for name in &targets {
-            let service = &eph.services[*name];
-            if matches!(hooks, Hooks::All | Hooks::PreStartOnly) {
-                self.run_service_pre_start(eph, &resolved, service).await?;
-            }
-            let result = self.create_service(name, service, eph, &resolved).await?;
-            self.clear_failed_start_output(name);
-            // Persist after every service, not once at the end: if a later
-            // target's pre-start hook or creation fails, `eph up` exits with
-            // this in-memory state discarded, and anything not yet on disk is
-            // a process or container that `eph down` cannot see. run= services
-            // used to leak exactly this way.
-            self.state.save(&self.workspace).await?;
-            resolved.insert((*name).clone(), result.clone());
-            running.insert((*name).clone(), result);
+            self.start_target(eph, name, hooks, &mut up).await?;
         }
+        self.restart_stale_services(eph, hooks, &mut up).await?;
 
         if !matches!(hooks, Hooks::All) {
-            return Ok(running);
+            return Ok(up);
         }
 
-        // Phase 2: run post-start hooks with the full environment. `resolved`
+        // Phase 2: run post-start hooks with the full environment. `up.resolved`
         // already merges the services running from a previous `up` with the ones
         // just started, so cross-service references resolve even on a filtered
         // `eph up <one-service>`.
         for name in &targets {
-            self.run_service_post_start(eph, &resolved, &eph.services[*name])
+            self.run_service_post_start(eph, &up.resolved, &eph.services[*name])
                 .await?;
         }
 
-        Ok(running)
+        Ok(up)
+    }
+
+    /// Run one target's `pre-start` hooks, create or reuse it, and record the
+    /// result in `up`.
+    async fn start_target(
+        &mut self,
+        eph: &EphFile,
+        name: &str,
+        hooks: Hooks,
+        up: &mut BringUp,
+    ) -> Result<()> {
+        let service = &eph.services[name];
+        if matches!(hooks, Hooks::All | Hooks::PreStartOnly) {
+            self.run_service_pre_start(eph, &up.resolved, service)
+                .await?;
+        }
+        let running = self
+            .create_service(name, service, eph, &up.resolved)
+            .await?;
+        self.clear_failed_start_output(name);
+        // Persist after every service, not once at the end: if a later
+        // target's pre-start hook or creation fails, `eph up` exits with
+        // this in-memory state discarded, and anything not yet on disk is
+        // a process or container that `eph down` cannot see. run= services
+        // used to leak exactly this way.
+        self.state.save(&self.workspace).await?;
+        up.resolved.insert(name.to_string(), running.clone());
+        let env = self.runtime_env(eph, service, &up.resolved)?;
+        up.started
+            .insert(name.to_string(), StartedService { running, env });
+        Ok(())
+    }
+
+    /// Restart the services in `up` that were started with a port that has
+    /// moved since.
+    ///
+    /// A service's environment is resolved when it starts, from ports that can
+    /// still change afterwards: a `port=auto` service that loses its reserved
+    /// port is relaunched on a fresh one, and a container that is recreated is
+    /// published on a new one. A restart can itself move a port, so this
+    /// repeats until every service has the current ones.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a service fails to restart, or if ports are still
+    /// moving after [`MAX_STALE_RESTART_PASSES`].
+    async fn restart_stale_services(
+        &mut self,
+        eph: &EphFile,
+        hooks: Hooks,
+        up: &mut BringUp,
+    ) -> Result<()> {
+        for _ in 0..MAX_STALE_RESTART_PASSES {
+            let mut restarted = false;
+            for name in start_order(eph) {
+                if self.is_stale(eph, name, up)? {
+                    info!("A port that service {name} uses changed after it started");
+                    self.start_target(eph, name, hooks, up).await?;
+                    restarted = true;
+                }
+            }
+            if !restarted {
+                return Ok(());
+            }
+        }
+
+        let mut stale = Vec::new();
+        for name in start_order(eph) {
+            if self.is_stale(eph, name, up)? {
+                stale.push(name.as_str());
+            }
+        }
+        if !stale.is_empty() {
+            bail!(
+                "ports kept changing while services started, so these are running with an \
+                 outdated one: {}; run the command again",
+                stale.join(", ")
+            );
+        }
+        Ok(())
+    }
+
+    /// Whether `up` started this service with an environment that its current
+    /// ports no longer produce.
+    fn is_stale(&self, eph: &EphFile, name: &str, up: &BringUp) -> Result<bool> {
+        let Some(started) = up.started.get(name) else {
+            return Ok(false);
+        };
+        Ok(self.runtime_env(eph, &eph.services[name], &up.resolved)? != started.env)
     }
 
     /// Run one service's `pre-start` hooks against an already-resolved set of
@@ -2502,16 +2612,20 @@ impl ServiceManager {
             .filter(|name| name.as_str() != foreground)
             .cloned()
             .collect();
-        if !backing.is_empty() {
-            let hooks = if skip_hooks {
-                Hooks::None
-            } else {
-                Hooks::PreStartOnly
-            };
+        let hooks = if skip_hooks {
+            Hooks::None
+        } else {
+            Hooks::PreStartOnly
+        };
+        let backing_up = if backing.is_empty() {
+            None
+        } else {
             let reserve_ahead = [foreground.to_string()];
-            self.start_services_locked(eph, &backing, hooks, &reserve_ahead)
-                .await?;
-        }
+            Some(
+                self.start_services_locked(eph, &backing, hooks, &reserve_ahead)
+                    .await?,
+            )
+        };
 
         let mut running = self.status().await?;
         let owned = foreground.to_string();
@@ -2521,11 +2635,25 @@ impl ServiceManager {
             self.run_service_pre_start(eph, &running, service).await?;
         }
 
-        let foreground = self.start_foreground_locked(eph, foreground).await?;
+        let (app, child) = self.start_foreground_locked(eph, foreground).await?;
+        if let Some(mut up) = backing_up {
+            // The app may have moved off the port the backing services were
+            // given. Restarting them must not in turn move a port the app was
+            // given, since the app is already attached to the terminal.
+            up.resolved.insert(owned, app.clone());
+            let app_env = self.runtime_env(eph, service, &up.resolved)?;
+            self.restart_stale_services(eph, hooks, &mut up).await?;
+            if self.runtime_env(eph, service, &up.resolved)? != app_env {
+                bail!(
+                    "'{foreground}' had to move to another port, and a service it uses moved \
+                     with it; run `eph dev` again"
+                );
+            }
+        }
         if !skip_hooks {
             self.run_all_post_start(eph, services).await?;
         }
-        Ok(foreground)
+        Ok((app, child))
     }
 
     /// Run one service's `post-start` hooks against an already-resolved set of
@@ -2591,7 +2719,7 @@ impl ServiceManager {
         eph: &EphFile,
         running: &HashMap<String, RunningService>,
     ) -> Result<PreparedService> {
-        let service_env = || resolved_service_env(service, running);
+        let service_env = || self.runtime_env(eph, service, running);
         match &service.source {
             ServiceSource::Image(image) => {
                 self.docker.ensure_image(image).await?;
@@ -2664,10 +2792,7 @@ impl ServiceManager {
                         ports: ports.clone(),
                     },
                 );
-                let effective_env = self
-                    .app_env(eph, &effective_running, service)?
-                    .into_iter()
-                    .collect();
+                let effective_env = self.runtime_env(eph, service, &effective_running)?;
                 Ok(PreparedService {
                     fingerprint: runtime_fingerprint(
                         service,
@@ -3664,6 +3789,25 @@ impl ServiceManager {
             return ReadyOutcome::PortConflict;
         }
         ReadyOutcome::Exited
+    }
+
+    /// The resolved environment `service` runs with when `running` holds the
+    /// current ports, its own included for a `run=` service. This is what its
+    /// fingerprint covers, so a change here is a reason to recreate it.
+    fn runtime_env(
+        &self,
+        eph: &EphFile,
+        service: &Service,
+        running: &HashMap<String, RunningService>,
+    ) -> Result<BTreeMap<String, String>> {
+        match service.source {
+            ServiceSource::Command(_) => {
+                Ok(self.app_env(eph, running, service)?.into_iter().collect())
+            }
+            ServiceSource::Image(_) | ServiceSource::Dockerfile(_) | ServiceSource::Compose(_) => {
+                resolved_service_env(service, running)
+            }
+        }
     }
 
     /// The environment for a managed `run=` app eph launches.

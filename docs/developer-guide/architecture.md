@@ -360,7 +360,9 @@ the workspace directory:
   those ports before any hook runs and records them as the spawn path's reuse
   candidate, so the process normally binds the same port; if another process
   steals the port before spawn, the conflict relaunch moves the app to a
-  fresh one and a hook that captured the reserved value is stale). Only a
+  fresh one. Services already started with the reserved value are then
+  restarted, `pre-start` hooks included; any other hook that captured it is
+  stale). Only a
   container port Docker has not assigned yet is invisible to it. A failing
   hook aborts `up` before the service starts.
 - `post-start` runs in a **second phase** of `eph up`: every targeted service
