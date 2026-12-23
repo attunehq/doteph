@@ -80,6 +80,9 @@ How it behaves:
   eph reserving a port and your process binding it. An auto-port process that
   exits during startup is relaunched on a fresh port, up to four attempts.
   Fixed-port and portless processes fail immediately on an early exit.
+  Services that had already started with the old port, or with any other port
+  that moved during startup, are restarted with the new one, `pre-start` hooks
+  included.
 - **Use your framework's strict-port mode.** The self-heal works only if your
   dev server *exits* on a busy port. A framework that silently picks the next
   port instead (Vite without `--strictPort`, for example) sidesteps both the

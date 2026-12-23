@@ -169,6 +169,15 @@ therefore holds it (`PreviousPorts::Live`). Each `pre-start` then runs
 immediately before its service. After every selected service is healthy,
 `post-start` runs in the same order.
 
+A port can move after an earlier service was given it: a conflict relaunch takes
+a fresh port, and a recreated container is published on a new one.
+`start_services` keeps the environment each service was started with, and
+`restart_stale_services` restarts those whose environment no longer matches the
+current ports before any `post-start` runs. This is the same comparison the next
+`eph up` would make, so it restarts nothing that `up` would have kept. `eph dev`
+does the same for its backing services once the foreground app is up, and fails
+if that would in turn move a port the app was given.
+
 Image and Dockerfile services use Bollard for container create/start/exec.
 Compose delegates to the Docker CLI and queries the exact
 `expose.<alias>=<compose-service>:<port>` mapping. `run=` uses the platform shell
