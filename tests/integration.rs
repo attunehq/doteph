@@ -15,6 +15,10 @@ use sha2::{Digest, Sha256};
 use tokio::time::sleep;
 
 mod common;
+// The fixtures use POSIX shell syntax and `python3`.
+#[cfg(unix)]
+#[path = "integration/auto_port.rs"]
+mod auto_port;
 #[path = "integration/docker_context.rs"]
 mod docker_context;
 #[path = "integration/env_file.rs"]

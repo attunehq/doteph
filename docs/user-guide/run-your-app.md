@@ -73,8 +73,9 @@ How it behaves:
   process (most frameworks read `PORT`). The same port resolves everywhere
   else: other services' hooks, `eph env`, `APP_URL` above.
 - **Stable across restarts.** eph reuses the previously assigned port on the
-  next `eph up` when it is still free, so bookmarks and OAuth callback URLs
-  keep working. It only moves when the old port is taken.
+  next `eph up`, so bookmarks and OAuth callback URLs keep working. An app that
+  is already running keeps its port too, even when a config change restarts
+  it. The port only moves when another process or service has taken it.
 - **Self-healing on startup exit.** There is an unavoidable instant between
   eph reserving a port and your process binding it. An auto-port process that
   exits during startup is relaunched on a fresh port, up to four attempts.
