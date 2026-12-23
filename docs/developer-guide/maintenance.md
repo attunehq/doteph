@@ -226,6 +226,12 @@ asking when all of these hold:
 Merge with `gh pr merge --squash`. After merging, check that the `main` runs of
 CI, Release, and (for `docs/user-guide/` changes) Publish guide pass.
 
+Merge one PR at a time, and let each merge's Release dry run on `main` finish
+before merging the next. A newer push to `main` cancels the dry run still in
+progress, which leaves that commit without the green run that
+[Releases](#releases) asks for. If one was cancelled, rerun it with
+`gh run rerun <id>`.
+
 ## Reporting
 
 End each run with a short summary in the thread: what merged, what was
