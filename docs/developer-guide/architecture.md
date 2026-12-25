@@ -283,8 +283,12 @@ that constraint splits the two platforms:
   `OpenJobObject` by name fails, and keeping the name alive would need a
   persistent handle holder a daemonless CLI lacks. Teardown therefore walks
   parent links in a `sysinfo` snapshot from the tracked PID and terminates the
-  whole descendant tree. A child spawned after that snapshot can escape; that
-  is the accepted limit of snapshot-based teardown.
+  whole descendant tree. A process counts as a child only if it started no
+  earlier than its parent: Windows leaves a dead parent's PID on its children
+  and soon gives that PID to another process, so the link alone could lead to
+  an unrelated process, or to every service on the machine. A child spawned
+  after that snapshot can escape; that is the accepted limit of snapshot-based
+  teardown.
 
 The same `sysinfo` descendant walk is the Unix fallback when the recorded shell
 does not lead its own process group.

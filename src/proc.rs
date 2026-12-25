@@ -34,7 +34,9 @@
 //!   handle holder, which a daemonless CLI does not have. Teardown therefore
 //!   walks the live process table and terminates the wrapper together with every
 //!   process that descends from it. A child spawned after that snapshot can
-//!   escape, the accepted limitation of snapshot-based teardown.
+//!   escape, the accepted limitation of snapshot-based teardown. Parent PIDs
+//!   alone do not prove descent, because Windows keeps a dead parent's PID on
+//!   its children and reuses PIDs quickly; see [`TreeProcess`].
 //!
 //! On Unix the same descendant walk is the fallback for a service recorded
 //! before eph grouped its shells (legacy on-disk state, where the wrapper leads
@@ -66,6 +68,7 @@
 //!   std/tokio (hooks, health checks, the update worker) cannot re-leak them
 //!   either, including to grandchildren their shells leave behind.
 
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io;
 use std::num::NonZeroU32;
@@ -365,14 +368,14 @@ mod win {
     use std::path::{Path, PathBuf};
 
     use windows_sys::Win32::Foundation::{
-        CloseHandle, HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation, WAIT_OBJECT_0,
+        CloseHandle, FILETIME, HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation, WAIT_OBJECT_0,
     };
     use windows_sys::Win32::System::Threading::{
         CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DeleteProcThreadAttributeList,
-        EXTENDED_STARTUPINFO_PRESENT, INFINITE, InitializeProcThreadAttributeList,
-        LPPROC_THREAD_ATTRIBUTE_LIST, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_INFORMATION,
-        STARTF_USESTDHANDLES, STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute,
-        WaitForSingleObject,
+        EXTENDED_STARTUPINFO_PRESENT, GetProcessTimes, INFINITE, InitializeProcThreadAttributeList,
+        LPPROC_THREAD_ATTRIBUTE_LIST, OpenProcess, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+        PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, STARTF_USESTDHANDLES,
+        STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
     };
 
     /// A process spawned by [`spawn_captured`], tracked by its owned process
@@ -416,6 +419,54 @@ mod win {
             // observes the process actually gone, like tokio's kill().await.
             unsafe { WaitForSingleObject(handle, INFINITE) };
             Ok(())
+        }
+    }
+
+    /// A process held open so that its PID cannot be reused, with the time it
+    /// was created.
+    pub(super) struct OpenedProcess {
+        _handle: OwnedHandle,
+        created: u64,
+    }
+
+    impl OpenedProcess {
+        /// Open `pid`, or `None` if it is gone or eph may not even query it, in
+        /// which case eph may not terminate it either.
+        pub(super) fn open(pid: u32) -> Option<Self> {
+            // SAFETY: takes plain integers; a null return is checked below.
+            let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+            if handle.is_null() {
+                return None;
+            }
+            // SAFETY: OpenProcess returned an open handle that nothing else
+            // owns; `OwnedHandle` closes it exactly once.
+            let handle = unsafe { OwnedHandle::from_raw_handle(handle.cast()) };
+
+            let zero = FILETIME {
+                dwLowDateTime: 0,
+                dwHighDateTime: 0,
+            };
+            let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
+            // SAFETY: the handle is open with query access, and every
+            // out-pointer is to a live local.
+            let ok = unsafe {
+                GetProcessTimes(
+                    handle.as_raw_handle() as HANDLE,
+                    &mut created,
+                    &mut exited,
+                    &mut kernel,
+                    &mut user,
+                )
+            };
+            (ok != 0).then(|| OpenedProcess {
+                _handle: handle,
+                created: u64::from(created.dwHighDateTime) << 32 | u64::from(created.dwLowDateTime),
+            })
+        }
+
+        /// Creation time in 100-nanosecond steps.
+        pub(super) fn created(&self) -> u64 {
+            self.created
         }
     }
 
@@ -915,33 +966,77 @@ pub fn is_alive(pid: NonZeroU32) -> bool {
     }
 }
 
-/// Collect `root` and all of its descendant PIDs from a process snapshot.
+/// A process that [`process_tree`] found to belong to the tree.
 ///
-/// Builds a parent-to-children index over every process in `system`, then walks
-/// it breadth-first from `root`. A `seen` set guards against the cycle that PID
-/// reuse could otherwise fabricate. `root` is always included even if it is no
-/// longer present, so callers still attempt to signal it.
-fn process_tree(system: &System, root: Pid) -> Vec<Pid> {
-    use std::collections::{HashMap, HashSet};
+/// On Unix a parent PID is reliable: an orphan is reparented when its parent
+/// dies. Windows never updates it, so a process whose parent exited keeps
+/// naming a PID that Windows may since have given to an unrelated process.
+/// Ordinary desktops and servers are full of such processes: `wininit.exe`
+/// (the ancestor of every Windows service) and `explorer.exe` both outlive
+/// their parents. Trusting the PID alone would let a service that happens to
+/// receive one of those PIDs adopt them, and teardown would kill them.
+///
+/// So on Windows a process only counts as a child if it started no earlier
+/// than its parent, and each member's handle stays open for as long as the
+/// tree is in use. Windows does not reuse a PID while a handle to its process
+/// is open, so a member's PID keeps naming the process that was checked.
+struct TreeProcess {
+    pid: Pid,
+    #[cfg(windows)]
+    opened: win::OpenedProcess,
+}
 
+impl TreeProcess {
+    /// The root of a tree, or `None` if it is gone or cannot be opened.
+    fn root(pid: Pid) -> Option<Self> {
+        Some(TreeProcess {
+            pid,
+            #[cfg(windows)]
+            opened: win::OpenedProcess::open(pid.as_u32())?,
+        })
+    }
+
+    /// `pid`, which names `self` as its parent, or `None` if it is not really
+    /// a child of `self`.
+    fn child(&self, pid: Pid) -> Option<Self> {
+        let child = Self::root(pid)?;
+        #[cfg(windows)]
+        if child.opened.created() < self.opened.created() {
+            return None;
+        }
+        Some(child)
+    }
+}
+
+/// Collect `root` and all of its descendants from a process snapshot, parents
+/// before their children.
+fn process_tree(system: &System, root: Pid) -> Vec<TreeProcess> {
     let mut children: HashMap<Pid, Vec<Pid>> = HashMap::new();
     for (pid, process) in system.processes() {
         if let Some(parent) = process.parent() {
             children.entry(parent).or_default().push(*pid);
         }
     }
+    descendants(&children, root)
+}
 
-    let mut tree = Vec::new();
-    let mut seen = HashSet::new();
-    let mut stack = vec![root];
-    while let Some(pid) = stack.pop() {
-        if !seen.insert(pid) {
-            continue;
+/// Walk a parent-to-children index from `root`, keeping only the processes
+/// that [`TreeProcess::child`] accepts. The `seen` set guards against the
+/// cycle that PID reuse could otherwise fabricate.
+fn descendants(children: &HashMap<Pid, Vec<Pid>>, root: Pid) -> Vec<TreeProcess> {
+    let mut tree: Vec<TreeProcess> = TreeProcess::root(root).into_iter().collect();
+    let mut seen = HashSet::from([root]);
+    let mut next = 0;
+    while next < tree.len() {
+        for &pid in children.get(&tree[next].pid).into_iter().flatten() {
+            if !seen.contains(&pid)
+                && let Some(child) = tree[next].child(pid)
+            {
+                seen.insert(pid);
+                tree.push(child);
+            }
         }
-        tree.push(pid);
-        if let Some(kids) = children.get(&pid) {
-            stack.extend(kids.iter().copied());
-        }
+        next += 1;
     }
     tree
 }
@@ -967,11 +1062,9 @@ fn signal_tree(pid: NonZeroU32, signal: Signal) {
     let mut system = new_system();
     system.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing());
 
-    for target in process_tree(&system, Pid::from_u32(pid.get()))
-        .into_iter()
-        .rev()
-    {
-        if let Some(process) = system.process(target)
+    let tree = process_tree(&system, Pid::from_u32(pid.get()));
+    for target in tree.iter().rev() {
+        if let Some(process) = system.process(target.pid)
             && process.kill_with(signal).is_none()
         {
             process.kill();
@@ -1359,8 +1452,8 @@ mod tests {
             );
             let kids: Vec<NonZeroU32> = process_tree(&system, Pid::from_u32(root.get()))
                 .into_iter()
-                .filter(|p| p.as_u32() != root.get())
-                .filter_map(|p| NonZeroU32::new(p.as_u32()))
+                .filter_map(|p| NonZeroU32::new(p.pid.as_u32()))
+                .filter(|p| *p != root)
                 .collect();
             if !kids.is_empty() {
                 return kids;
@@ -1368,6 +1461,28 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         Vec::new()
+    }
+
+    /// Windows can give a dead parent's PID to a new process, whose "children"
+    /// then include processes older than itself. Teardown must not touch those.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn process_tree_leaves_out_a_process_older_than_its_parent() {
+        let mut older = spawn_sleeper();
+        let mut newer = spawn_sleeper();
+        let older_pid = Pid::from_u32(older.id().unwrap());
+        let newer_pid = Pid::from_u32(newer.id().unwrap());
+        let pids = |children: HashMap<Pid, Vec<Pid>>, root| -> Vec<Pid> {
+            descendants(&children, root).iter().map(|p| p.pid).collect()
+        };
+
+        let reused = pids(HashMap::from([(newer_pid, vec![older_pid])]), newer_pid);
+        let genuine = pids(HashMap::from([(older_pid, vec![newer_pid])]), older_pid);
+        older.kill().await.unwrap();
+        newer.kill().await.unwrap();
+
+        assert_eq!(reused, [newer_pid]);
+        assert_eq!(genuine, [older_pid, newer_pid]);
     }
 
     async fn poll_until_gone(pid: NonZeroU32) -> bool {
