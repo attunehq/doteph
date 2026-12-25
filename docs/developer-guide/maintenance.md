@@ -70,6 +70,12 @@ out:
   source installs go through rustup, which reads the pin. A lower minimum would
   be untested, and cargo's MSRV-aware resolver would hold dependencies back
   for it.
+- Before merging, start the Windows binary. CI builds `x86_64-pc-windows-gnu`
+  but never runs it, and that target depends on the MinGW linker the runner
+  installs, so a bad pairing could still build. Download it from the PR's
+  Release dry run (`gh run download <run-id> -n eph-x86_64-pc-windows-gnu`)
+  and, on a Windows machine, check that `eph --version`, `eph check`, and
+  `eph update` succeed.
 - When a stabilized feature or std API makes existing code simpler, a
   follow-up PR adopting it is welcome.
 - A new Rust edition is a routine upgrade once it is stable: run
