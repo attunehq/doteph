@@ -36,17 +36,29 @@ jobs:
                     - name: Linux
                       os: ubuntu-latest
                       installer: shell
+                      shell: bash
                     - name: macOS
                       os: macos-15-intel
                       installer: shell
+                      shell: bash
                     - name: Windows
                       os: windows-latest
                       installer: powershell
+                      shell: pwsh
+                    # The PowerShell that comes with Windows. Its web requests
+                    # behave differently from PowerShell 7's.
+                    - name: Windows PowerShell 5.1
+                      os: windows-latest
+                      installer: powershell
+                      shell: powershell
                 scenario:
                     - help
                     - fresh-latest
                     - fresh-versioned
                     - upgrade-versioned
+        defaults:
+            run:
+                shell: ${{ matrix.platform.shell }}
 
         steps:
             - uses: actions/checkout@v7
@@ -89,7 +101,6 @@ jobs:
 
             - name: Run shell installer
               if: matrix.platform.installer == 'shell'
-              shell: bash
               env:
                   LATEST_VERSION: ${{ steps.releases.outputs.latest_version }}
                   PREVIOUS_VERSION: ${{ steps.releases.outputs.previous_version }}
@@ -169,7 +180,6 @@ jobs:
 
             - name: Run PowerShell installer
               if: matrix.platform.installer == 'powershell'
-              shell: pwsh
               env:
                   LATEST_VERSION: ${{ steps.releases.outputs.latest_version }}
                   PREVIOUS_VERSION: ${{ steps.releases.outputs.previous_version }}
