@@ -28,8 +28,8 @@ param(
 
 # GitHub repository configuration
 $REPO = if ($env:EPH_REPO) { $env:EPH_REPO } else { "attunehq/doteph" }
-$GITHUB_API = "https://api.github.com/repos/$REPO/releases"
-$GITHUB_DOWNLOAD_DEFAULT = "https://github.com/$REPO/releases/download"
+$GITHUB_RELEASES = "https://github.com/$REPO/releases"
+$GITHUB_DOWNLOAD_DEFAULT = "$GITHUB_RELEASES/download"
 
 function Write-Info {
     param([string]$Message)
@@ -74,16 +74,57 @@ Examples:
     exit 0
 }
 
+# Run a web request, trying again when the server is briefly unavailable (HTTP
+# 408, 429, or 5xx, or no answer at all). Windows PowerShell 5.1 has no retry
+# option of its own.
+function Invoke-WithRetry {
+    param([scriptblock]$Request)
+
+    foreach ($delay in 1, 2, 4, 8) {
+        try {
+            return & $Request
+        }
+        catch {
+            $status = [int]$_.Exception.Response.StatusCode
+            if ($status -ge 400 -and $status -lt 500 -and $status -notin 408, 429) {
+                throw
+            }
+            Start-Sleep -Seconds $delay
+        }
+    }
+    & $Request
+}
+
+# Get the latest version number from the page GitHub redirects /releases/latest
+# to, .../releases/tag/vX.Y.Z. The GitHub API would answer too, but it allows
+# only 60 anonymous requests an hour from one address, which people behind a
+# shared address and CI runners run out of.
 function Get-LatestVersion {
-    $latestUrl = "$GITHUB_API/latest"
+    $latestUrl = "$GITHUB_RELEASES/latest"
 
     try {
-        $response = Invoke-RestMethod -Uri $latestUrl -ErrorAction Stop
-        return $response.tag_name -replace '^v', ''
+        $response = Invoke-WithRetry {
+            Invoke-WebRequest -Uri $latestUrl -UseBasicParsing -ErrorAction Stop
+        }
     }
     catch {
-        Write-Error-Message "Failed to fetch latest release from $latestUrl. Error: $_"
+        Write-Error-Message "Failed to look up the latest release at $latestUrl. Error: $_"
     }
+
+    # The final address is in a different place in PowerShell 7 and in Windows
+    # PowerShell 5.1.
+    $finalUrl = if ($response.BaseResponse.RequestMessage) {
+        $response.BaseResponse.RequestMessage.RequestUri.AbsoluteUri
+    }
+    else {
+        $response.BaseResponse.ResponseUri.AbsoluteUri
+    }
+
+    # Without a published release, GitHub redirects to the release list instead.
+    if ($finalUrl -notmatch '/releases/tag/v(.+)$') {
+        Write-Error-Message "Could not find a published release at $latestUrl (it led to $finalUrl)"
+    }
+    return $Matches[1]
 }
 
 function Get-Platform {
@@ -130,7 +171,9 @@ function Install-Binary {
 
     try {
         # Download archive
-        Invoke-WebRequest -Uri $downloadUrl -OutFile $archivePath -ErrorAction Stop
+        Invoke-WithRetry {
+            Invoke-WebRequest -Uri $downloadUrl -OutFile $archivePath -UseBasicParsing -ErrorAction Stop
+        }
     }
     catch {
         Write-Error-Message "Failed to download from $downloadUrl. Error: $_"
@@ -140,7 +183,9 @@ function Install-Binary {
 
     # Download checksums
     try {
-        $checksums = Invoke-RestMethod -Uri $checksumsUrl -ErrorAction Stop
+        $checksums = Invoke-WithRetry {
+            Invoke-RestMethod -Uri $checksumsUrl -UseBasicParsing -ErrorAction Stop
+        }
     }
     catch {
         Write-Error-Message "Could not download checksums from $checksumsUrl. Error: $_"

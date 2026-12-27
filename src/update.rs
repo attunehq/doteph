@@ -1,7 +1,7 @@
 //! Self-update for the `eph` binary from GitHub Releases.
 //!
 //! `eph update` is a native updater with no dependency on a shell or `curl`: it
-//! resolves the latest published release through the GitHub API, downloads the
+//! resolves the latest published release from its page on GitHub, downloads the
 //! release archive that matches this binary's build target, verifies it against
 //! the release `checksums.txt`, extracts the `eph` binary, and atomically swaps
 //! it over the running executable. It mirrors what `scripts/install.sh` and
@@ -31,6 +31,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use ureq::ResponseExt;
 
 /// The GitHub `owner/repo` releases are pulled from. `EPH_REPO` overrides it,
 /// matching the `REPO` the install scripts honor.
@@ -42,12 +43,11 @@ pub const DEFAULT_REPO: &str = "attunehq/doteph";
 /// runtime OS/arch detection cannot distinguish.
 pub const TARGET: &str = env!("EPH_TARGET");
 
-/// User-Agent sent on every request. The GitHub API rejects requests without
-/// one, and a descriptive value makes the traffic identifiable in logs.
+/// User-Agent sent on every request, so the traffic is identifiable in logs.
 const USER_AGENT: &str = "eph-selfupdate";
 
-/// Bound on metadata reads (the release JSON and `checksums.txt`). Both are tiny;
-/// this only guards against a misbehaving endpoint streaming without end.
+/// Bound on reading `checksums.txt`. It is tiny; this only guards against a
+/// misbehaving endpoint streaming without end.
 const MAX_METADATA: u64 = 4 << 20; // 4 MiB
 
 /// Bound on the archive download and extraction, a defensive sanity cap well
@@ -105,8 +105,8 @@ pub(crate) fn binary_name() -> &'static str {
 pub struct Updater {
     /// The `owner/repo` to download from.
     repo: String,
-    /// Base URL for the GitHub API. Overridable for tests.
-    api_base: String,
+    /// Base URL of the GitHub site. Overridable for tests.
+    github_base: String,
     /// When set (via `EPH_BASE_URL`), overrides the per-tag GitHub download URL
     /// for the archive and `checksums.txt`. It mirrors the install scripts'
     /// base-URL override and lets tests point at a local server.
@@ -128,14 +128,14 @@ impl Updater {
     pub fn new() -> Self {
         Self::with_endpoints(
             effective_repo(),
-            "https://api.github.com".to_string(),
+            "https://github.com".to_string(),
             env_nonempty("EPH_BASE_URL"),
         )
     }
 
     /// Build an updater with explicit endpoints. Tests use this to point at a
     /// local server; [`Updater::new`] wraps it with the GitHub defaults.
-    fn with_endpoints(repo: String, api_base: String, download_base: Option<String>) -> Self {
+    fn with_endpoints(repo: String, github_base: String, download_base: Option<String>) -> Self {
         // A global timeout keeps a stalled network from wedging `eph update`: the
         // whole operation is a few small requests plus one archive download.
         let config = ureq::Agent::config_builder()
@@ -143,31 +143,34 @@ impl Updater {
             .build();
         Self {
             repo,
-            api_base,
+            github_base,
             download_base,
             agent: config.into(),
         }
     }
 
-    /// Resolve the tag of the latest published release, the same release the
-    /// install scripts resolve through the GitHub API. GitHub's `releases/latest`
-    /// excludes prereleases, so this is always a stable `vX.Y.Z` tag.
+    /// Resolve the tag of the latest published release from the page GitHub
+    /// redirects `/releases/latest` to, `.../releases/tag/vX.Y.Z`, as the install
+    /// scripts do. GitHub excludes prereleases there, so this is always a stable
+    /// `vX.Y.Z` tag.
+    ///
+    /// The GitHub API would answer too, but it allows only 60 anonymous requests
+    /// an hour from one address, which people behind a shared address run out of.
     pub fn latest_tag(&self) -> Result<String> {
-        let url = format!("{}/repos/{}/releases/latest", self.api_base, self.repo);
-        let body = self
-            .get_bytes(&url, Some("application/vnd.github+json"))
+        let url = format!("{}/{}/releases/latest", self.github_base, self.repo);
+        let response = self
+            .agent
+            .get(&url)
+            .header("User-Agent", USER_AGENT)
+            .call()
+            .map_err(|e| anyhow!("GET {url}: {e}"))
             .with_context(|| format!("resolve the latest release for {}", self.repo))?;
 
-        #[derive(serde::Deserialize)]
-        struct Release {
-            tag_name: String,
+        // Without a published release, GitHub redirects to the release list.
+        match response.get_uri().path().split_once("/releases/tag/") {
+            Some((_, tag)) if !tag.is_empty() => Ok(tag.to_string()),
+            _ => bail!("no published release found for {}", self.repo),
         }
-        let release: Release =
-            serde_json::from_slice(&body).context("parse the latest-release response")?;
-        if release.tag_name.is_empty() {
-            bail!("no published release found for {}", self.repo);
-        }
-        Ok(release.tag_name)
     }
 
     /// The release archive filename for this build target, matching the name the
@@ -180,7 +183,10 @@ impl Updater {
     fn download_base(&self, tag: &str) -> String {
         match &self.download_base {
             Some(base) => base.trim_end_matches('/').to_string(),
-            None => format!("https://github.com/{}/releases/download/{}", self.repo, tag),
+            None => format!(
+                "{}/{}/releases/download/{}",
+                self.github_base, self.repo, tag
+            ),
         }
     }
 
@@ -196,7 +202,7 @@ impl Updater {
         let base = self.download_base(tag);
 
         let sums = self
-            .get_bytes(&format!("{base}/checksums.txt"), None)
+            .get_bytes(&format!("{base}/checksums.txt"))
             .context("download checksums.txt")?;
         let want = checksum_for(&sums, &asset)?;
 
@@ -222,13 +228,14 @@ impl Updater {
     }
 
     /// GET `url` and return the response body, bounded by [`MAX_METADATA`]. Used
-    /// for the small metadata reads (release JSON, `checksums.txt`).
-    fn get_bytes(&self, url: &str, accept: Option<&str>) -> Result<Vec<u8>> {
-        let mut request = self.agent.get(url).header("User-Agent", USER_AGENT);
-        if let Some(accept) = accept {
-            request = request.header("Accept", accept);
-        }
-        let mut response = request.call().map_err(|e| anyhow!("GET {url}: {e}"))?;
+    /// for the small `checksums.txt`.
+    fn get_bytes(&self, url: &str) -> Result<Vec<u8>> {
+        let mut response = self
+            .agent
+            .get(url)
+            .header("User-Agent", USER_AGENT)
+            .call()
+            .map_err(|e| anyhow!("GET {url}: {e}"))?;
         response
             .body_mut()
             .with_config()
@@ -752,14 +759,22 @@ mod tests {
         assert!(err.contains("did not contain"), "got: {err}");
     }
 
-    /// A minimal single-shot HTTP server: it serves each canned `(path, body)`
+    /// What the test server answers a request with.
+    enum Reply {
+        /// 200 with this body.
+        Body(Vec<u8>),
+        /// 302 to this path on the same server.
+        RedirectTo(&'static str),
+    }
+
+    /// A minimal single-shot HTTP server: it serves each canned `(path, reply)`
     /// route once, on its own connection, then the accept loop moves on. It
     /// exercises the real ureq client without a network or extra dependency.
-    fn serve(routes: Vec<(String, Vec<u8>)>) -> String {
+    fn serve(routes: Vec<(String, Reply)>) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         std::thread::spawn(move || {
-            for (path, body) in routes {
+            for (path, reply) in routes {
                 let (mut stream, _) = listener.accept().unwrap();
 
                 // Read the request head so the client's write side is drained
@@ -776,12 +791,16 @@ mod tests {
                 let request_line = String::from_utf8_lossy(&req);
                 let served = request_line.lines().next().unwrap_or("");
                 assert!(
-                    served.contains(&path),
+                    served.starts_with(&format!("GET {path} ")),
                     "expected a request for {path}, got: {served}"
                 );
 
+                let (status, body) = match reply {
+                    Reply::Body(body) => ("200 OK".to_string(), body),
+                    Reply::RedirectTo(to) => (format!("302 Found\r\nLocation: {to}"), Vec::new()),
+                };
                 let head = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                     body.len()
                 );
                 stream.write_all(head.as_bytes()).unwrap();
@@ -792,14 +811,31 @@ mod tests {
         base
     }
 
+    /// Run [`Updater::latest_tag`] against a server that redirects
+    /// `/releases/latest` to `landing`, as GitHub does.
+    fn latest_tag_when_redirected_to(landing: &'static str) -> Result<String> {
+        let base = serve(vec![
+            (
+                "/attunehq/doteph/releases/latest".to_string(),
+                Reply::RedirectTo(landing),
+            ),
+            (landing.to_string(), Reply::Body(b"<html>".to_vec())),
+        ]);
+        Updater::with_endpoints("attunehq/doteph".to_string(), base, None).latest_tag()
+    }
+
     #[test]
-    fn latest_tag_parses_the_github_response() {
-        let base = serve(vec![(
-            "/repos/attunehq/doteph/releases/latest".to_string(),
-            br#"{"tag_name":"v9.9.9","name":"v9.9.9"}"#.to_vec(),
-        )]);
-        let updater = Updater::with_endpoints("attunehq/doteph".to_string(), base, None);
-        assert_eq!(updater.latest_tag().unwrap(), "v9.9.9");
+    fn latest_tag_comes_from_the_page_github_redirects_to() {
+        let tag = latest_tag_when_redirected_to("/attunehq/doteph/releases/tag/v9.9.9");
+        assert_eq!(tag.unwrap(), "v9.9.9");
+    }
+
+    #[test]
+    fn latest_tag_errors_when_nothing_is_published() {
+        let err = latest_tag_when_redirected_to("/attunehq/doteph/releases")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("no published release"), "got: {err}");
     }
 
     #[test]
@@ -812,8 +848,11 @@ mod tests {
         // The download base serves checksums.txt first, then the archive, in the
         // order fetch() requests them.
         let base = serve(vec![
-            ("/dl/checksums.txt".to_string(), checksums.into_bytes()),
-            (format!("/dl/{asset}"), archive),
+            (
+                "/dl/checksums.txt".to_string(),
+                Reply::Body(checksums.into_bytes()),
+            ),
+            (format!("/dl/{asset}"), Reply::Body(archive)),
         ]);
         let updater = Updater::with_endpoints(
             "attunehq/doteph".to_string(),
@@ -840,8 +879,11 @@ mod tests {
         let checksums = format!("{}  ./{asset}\n", "0".repeat(64));
 
         let base = serve(vec![
-            ("/dl/checksums.txt".to_string(), checksums.into_bytes()),
-            (format!("/dl/{asset}"), archive),
+            (
+                "/dl/checksums.txt".to_string(),
+                Reply::Body(checksums.into_bytes()),
+            ),
+            (format!("/dl/{asset}"), Reply::Body(archive)),
         ]);
         let updater = Updater::with_endpoints(
             "attunehq/doteph".to_string(),

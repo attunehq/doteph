@@ -207,10 +207,8 @@ the draft notes instead of tagging.
    directory install the previous release with `scripts/install.sh -v <prev>
    -b <dir>`, run `<dir>/eph update`, and confirm `<dir>/eph --version` prints
    the new tag.
-   An installer job that fails with a 403 from `api.github.com` most likely
-   hit GitHub's limit on anonymous requests, which CI runners share: rerun it
-   with `gh run rerun <id> --failed`. Any other failure, or a 403 that
-   persists, needs investigating.
+   The installers already retry a download when GitHub is briefly unavailable,
+   so a failed installer job needs investigating.
 
 **When a release is bad.** If the Release run fails before publishing, fix the
 cause in a PR and tag the next patch version; never move or reuse a tag. If a
