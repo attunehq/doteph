@@ -34,7 +34,7 @@ these steps in order, skipping any with nothing to do:
 6. **Issues and external PRs.** Triage what is new, fix bugs, and implement
    routine feature requests.
 7. **Release.** Cut a patch release when [Releases](#releases) says one is
-   due.
+   due, and keep Jess's Macs on the latest one.
 8. **Report.** End with a short summary in the thread, and message Jess only
    when something needs her.
 
@@ -209,6 +209,13 @@ the draft notes instead of tagging.
    the new tag.
    The installers already retry a download when GitHub is briefly unavailable,
    so a failed installer job needs investigating.
+
+**Jess's Macs.** Jess uses eph on two Macs, JessBox and JessBook, and wants both
+on the latest release. On every run, including those that release nothing, once
+the latest release has passed step 4, run `eph update` on each, then confirm
+that `eph --version` prints the release's tag. The run is on one Mac; reach the
+other with `ssh jessbook 'zsh -lc "eph update"'` (or `ssh jessbox`). If the other
+Mac can't be reached, say so in the report, and the next run catches it up.
 
 **When a release is bad.** If the Release run fails before publishing, fix the
 cause in a PR and tag the next patch version; never move or reuse a tag. If a
