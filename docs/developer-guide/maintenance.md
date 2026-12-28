@@ -10,10 +10,10 @@ changes, so the next run picks it up.
 
 ## The Daily Run
 
-The run is part of "Daily project maintenance", one T3 scheduled task on
-JessBox that looks after several of Jess's projects, each by its own policy.
-Each run starts a fresh session in the same thread. For eph, it works through
-these steps in order, skipping any with nothing to do:
+The run is part of "Daily project maintenance", one T3 scheduled task that
+looks after several of Jess's projects, each by its own policy. Each run starts
+a fresh session in the same thread. For eph, it works through these steps in
+order, skipping any with nothing to do:
 
 1. **Catch up on open work.** List open PRs with the `maintenance` label, and
    open Dependabot PRs. Update stale branches, fix failing checks, answer
@@ -44,15 +44,17 @@ work once five maintenance PRs are open and unmerged.
 ## Working Rules
 
 - Work in a fresh git worktree from `origin/main` (`git worktree add`). Never
-  edit the shared checkout at `/Users/jess/projects/doteph`, and remove the
-  worktree when done.
+  edit the shared checkout, and remove the worktree when done.
+- This repository is public. Keep the names of Jess's machines, paths in her home
+  directory, and Slack IDs out of it: files, commits, PRs, and issues alike. The
+  scheduled task's own instructions have them.
 - One concern per PR: the toolchain bump, the compatible-update batch, each
   major upgrade, and the Actions batch get their own PR, so a revert is one
   click. Upgrades that must move together share one PR.
 - Label every PR the run opens with `maintenance`.
 - Run the [checks](building-and-testing.md#linting-and-formatting) before
-  pushing, including the Docker-backed tests (Docker is running on JessBox).
-  CI is the merge gate, not the first test.
+  pushing, including the Docker-backed tests (the run's machine has Docker
+  running). CI is the merge gate, not the first test.
 - Follow [CONTRIBUTING.md](../../CONTRIBUTING.md), fill in the PR template, and
   update docs (`README.md`, `docs/`, bundled skills under `skills/`) in the same
   PR when behavior changes. Run `make skills` after editing a skill source.
@@ -210,12 +212,13 @@ the draft notes instead of tagging.
    The installers already retry a download when GitHub is briefly unavailable,
    so a failed installer job needs investigating.
 
-**Jess's Macs.** Jess uses eph on two Macs, JessBox and JessBook, and wants both
-on the latest release. On every run, including those that release nothing, once
-the latest release has passed step 4, run `eph update` on each, then confirm
-that `eph --version` prints the release's tag. The run is on one Mac; reach the
-other with `ssh jessbook 'zsh -lc "eph update"'` (or `ssh jessbox`). If the other
-Mac can't be reached, say so in the report, and the next run catches it up.
+**Jess's Macs.** Jess uses eph on two Macs, the one the run is on and another
+it reaches over SSH, and wants both on the latest release. On every run,
+including those that release nothing, once the latest release has passed step 4,
+run `eph update` on each, then confirm that `eph --version` prints the release's
+tag. Over SSH, use a login shell (`zsh -lc`) so that `eph` is on the `PATH`. If
+the other Mac can't be reached, say so in the report, and the next run catches it
+up.
 
 **When a release is bad.** If the Release run fails before publishing, fix the
 cause in a PR and tag the next patch version; never move or reuse a tag. If a
@@ -247,8 +250,7 @@ progress, which leaves that commit without the green run that
 
 End each run with a short summary in the thread: what merged, what was
 released, what is open and why, and what needs Jess. A routine patch release
-is not a decision and sends no message. When something needs her, send one Slack message to
-her Tuna DM (`tuna messages send D0AE5N604RE`) that names each decision, links
-the PR or issue, and gives your recommendation. A run sends at most
-one message, covering every project it maintains. A quiet day with nothing to
-decide sends no message.
+is not a decision and sends no message. When something needs her, send her one
+Slack DM through Tuna that names each decision, links the PR or issue, and gives
+your recommendation. A run sends at most one message, covering every project it
+maintains. A quiet day with nothing to decide sends no message.
